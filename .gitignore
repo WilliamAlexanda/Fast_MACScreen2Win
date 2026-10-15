@@ -1,0 +1,9 @@
+# Mac build output
+mac/sender
+# Windows build output / downloaded dependencies
+windows/deps/
+windows/out/
+windows/*.exe
+windows/*.obj
+windows/receiver_last_ip.txt
+.DS_Store
