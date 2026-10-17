@@ -26,6 +26,9 @@ struct Options {
     var lowLatencyRC = false // 实测 M2 上 HEVC 开启后编码反而慢一倍
     var width = 0   // 0 = 显示器原生像素分辨率
     var height = 0
+    var virtualW = 0, virtualH = 0 // --virtual：创建虚拟屏（逻辑分辨率，即「看起来像」的尺寸）
+    var hidpi = false               // 虚拟屏开启 HiDPI（实际像素 = 2 倍）
+    var refresh = 0                 // 虚拟屏刷新率，0 = 跟 --fps 一致
     var noCap = false   // 默认超过 4K 像素数时缩到 4K（M2 编码 5K 跟不上 60fps）
     var maxInFlight = 2 // 已发送但 Windows 尚未解码完成的帧数上限，超过就丢采集帧（不会破坏参考帧链）
 
@@ -48,10 +51,16 @@ struct Options {
             case "--max-inflight": o.maxInFlight = max(1, Int(next()) ?? 2)
             case "--list": o.display = -1
             case "--no-cap": o.noCap = true
+            case "--virtual":
+                let p = next().split(separator: "x").compactMap { Int($0) }
+                if p.count == 2 { o.virtualW = p[0]; o.virtualH = p[1] }
+            case "--hidpi": o.hidpi = true
+            case "--refresh": o.refresh = Int(next()) ?? 0
             default:
                 print("""
                 用法: sender [--port 9999] [--display N] [--fps 65] [--bitrate 200] [--link 1000] [--h264]
                              [--size 3840x2160] [--max-inflight 2] [--llrc] [--no-cap] [--list]
+                             [--virtual 1920x1080 [--hidpi] [--refresh 65]]
                 """)
                 exit(a == "-h" || a == "--help" ? 0 : 1)
             }
@@ -404,17 +413,88 @@ final class Capturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 }
 
+// MARK: - 虚拟屏（CGVirtualDisplay，macOS 未公开 API，声明见 CGVirtualDisplay.h）
+
+/// 进程存活期间虚拟屏一直存在；进程退出（包括关闭终端窗口）时系统自动移除
+final class VirtualScreen {
+    private let display: CGVirtualDisplay
+    var displayID: CGDirectDisplayID { display.displayID }
+
+    init(width: Int, height: Int, hidpi: Bool, refresh: Int) throws {
+        let scale = hidpi ? 2 : 1
+        let d = CGVirtualDisplayDescriptor()
+        d.setDispatchQueue(DispatchQueue.main)
+        d.name = "ScreenStream \(width)x\(height)\(hidpi ? " HiDPI" : "")"
+        d.maxPixelsWide = UInt32(width * scale)
+        d.maxPixelsHigh = UInt32(height * scale)
+        // 按约 110 点/英寸 给出物理尺寸，系统据此决定默认缩放
+        d.sizeInMillimeters = CGSize(width: Double(width) * 25.4 / 110, height: Double(height) * 25.4 / 110)
+        d.vendorID = 0x5353
+        d.productID = 0x0001
+        // 同一分辨率用同一序列号，macOS 会记住它的排列位置；若同序列号的虚拟屏已存在（另一个 sender 在用）则换一个
+        var created: CGVirtualDisplay?
+        for k in 0..<4 where created == nil {
+            d.serialNum = UInt32(width * 10000 + height + k * 100_000_000)
+            created = CGVirtualDisplay(descriptor: d)
+        }
+        guard let vd = created else { throw err("创建虚拟屏失败") }
+        display = vd
+
+        let settings = CGVirtualDisplaySettings()
+        settings.hiDPI = hidpi ? 1 : 0
+        // 模式填逻辑尺寸；开启 hiDPI 后系统会自动提供 2 倍像素的 HiDPI 版本
+        settings.modes = [CGVirtualDisplayMode(width: UInt(width), height: UInt(height), refreshRate: CGFloat(refresh))]
+        guard vd.apply(settings) else { throw err("虚拟屏设置失败") }
+
+        // 新屏幕上线需要一点时间；上线后主动切到目标模式（系统默认选的不一定是 HiDPI 那个）
+        let id = vd.displayID
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+        for _ in 0..<40 {
+            let modes = (CGDisplayCopyAllDisplayModes(id, opts) as? [CGDisplayMode]) ?? []
+            if let m = modes.first(where: { $0.width == width && $0.height == height && $0.pixelWidth == width * scale }) {
+                CGDisplaySetDisplayMode(id, m, nil)
+            }
+            if let cur = CGDisplayCopyDisplayMode(id), cur.width == width, cur.pixelWidth == width * scale {
+                print("已创建虚拟屏: 看起来像 \(width)x\(height)，实际 \(cur.pixelWidth)x\(cur.pixelHeight) 像素 @\(Int(cur.refreshRate))Hz")
+                return
+            }
+            usleep(100_000)
+        }
+        throw err("虚拟屏没有切换到 \(width)x\(height)\(hidpi ? " HiDPI" : "")")
+    }
+}
+
+func err(_ msg: String) -> NSError { NSError(domain: "ScreenStream", code: 1, userInfo: [NSLocalizedDescriptionKey: msg]) }
+
 // MARK: - main
 
 setlinebuf(stdout)
-let opt = Options.parse()
+var opt = Options.parse()
 var capturer: Capturer?
+var virtualScreen: VirtualScreen?
 
 Task {
     do {
+        if opt.virtualW > 0 {
+            let vs = try VirtualScreen(width: opt.virtualW, height: opt.virtualH, hidpi: opt.hidpi,
+                                       refresh: opt.refresh > 0 ? opt.refresh : max(opt.fps, 60))
+            virtualScreen = vs
+            // 等它出现在 ScreenCaptureKit 的屏幕列表里，然后按 ID 选中
+            var found: Int?
+            for _ in 0..<50 {
+                let c = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                if let i = c.displays.firstIndex(where: { $0.displayID == vs.displayID }) { found = i; break }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard found != nil else {
+                throw err("虚拟屏没有出现在可采集的屏幕列表里。实际像素可能超过了这台 Mac 的采集上限"
+                          + "（M2 实测：7680 宽不行，6400 宽可以），请关闭 HiDPI 或选更小的分辨率。")
+            }
+            opt.display = Int(vs.displayID)
+        }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let displays = content.displays
-        for (i, d) in displays.enumerated() {
+        for (i, d) in displays.enumerated() where opt.virtualW == 0 {
             let mode = CGDisplayCopyDisplayMode(d.displayID)
             let name = NSScreen.screens.first {
                 ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == d.displayID
@@ -423,8 +503,8 @@ Task {
             print("[\(i)] \(name) — \(pw)x\(ph) 像素\(pw > d.width ? " (HiDPI)" : "") — display \(d.displayID)")
         }
         if opt.display < 0 { exit(0) }
-        // --display 既可以是方括号里的序号，也可以是 display 后面的 ID
-        let byIndex = opt.display < displays.count ? displays[opt.display] : nil
+        // --display 既可以是方括号里的序号，也可以是 display 后面的 ID（虚拟屏只按 ID 匹配）
+        let byIndex = opt.virtualW == 0 && opt.display < displays.count ? displays[opt.display] : nil
         let byID = displays.first { $0.displayID == CGDirectDisplayID(opt.display) }
         guard let d = byIndex ?? byID else { print("没有显示器 \(opt.display)，请用方括号里的序号"); exit(1) }
         let mode = CGDisplayCopyDisplayMode(d.displayID)
@@ -446,10 +526,12 @@ Task {
         let cap = Capturer(encoder: enc, server: server)
         try await cap.start(display: d, width: w, height: h, fps: opt.fps)
         capturer = cap
-        print("采集显示器 [\(opt.display)] \(w)x\(h)，监听 TCP \(opt.port)，等待 Windows 端连接…")
+        print("\(virtualScreen != nil ? "采集虚拟屏" : "采集显示器 [\(opt.display)]") \(w)x\(h)，监听 TCP \(opt.port)，等待 Windows 端连接…")
     } catch {
         print("启动失败: \(error.localizedDescription)")
-        print("如果是权限问题：系统设置 → 隐私与安全性 → 屏幕录制，允许当前终端，然后重启终端。")
+        if !error.localizedDescription.contains("虚拟屏") {
+            print("如果是权限问题：系统设置 → 隐私与安全性 → 屏幕录制，允许当前终端，然后重启终端。")
+        }
         exit(1)
     }
 }
