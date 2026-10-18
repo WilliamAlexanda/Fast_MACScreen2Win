@@ -3,12 +3,15 @@
 //
 // 协议 (little-endian):
 //   连接建立后发送 Hello: "SSTR" u32 codec(0=H.264,1=HEVC) u32 width u32 height
-//   之后每帧:            u32 payloadLen u32 flags(bit0=keyframe) u64 captureTimeUs, 然后是 Annex-B 码流
-//   接收端回传 ACK:       u32 type(1=解码完成,2=已显示,3=请求关键帧) u32 0 u64 captureTimeUs（原样回传，Mac 端用自己的时钟算延迟）
+//   之后每帧:            u32 payloadLen u32 flags(bit0=keyframe, bit1=心跳) u64 captureTimeUs, 然后是 Annex-B 码流
+//                        心跳: payloadLen=0, flags=2；1 秒内没发过帧就发一个，接收端 3 秒收不到任何东西即判定断线并重连
+//   接收端回传 ACK:       u32 type(1=解码完成,2=已显示,3=请求关键帧,4=心跳) u32 0 u64 captureTimeUs（原样回传，Mac 端用自己的时钟算延迟）
+//                        Mac 端 5 秒收不到接收端任何消息即断开该连接（对方休眠/断网时不会发 FIN）
 
 import AppKit
 import CoreMedia
 import CoreVideo
+import IOKit.pwr_mgt
 import Foundation
 import Network
 import ScreenCaptureKit
@@ -75,8 +78,27 @@ func nowUs() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000 }
 
 final class Server {
     private let queue = DispatchQueue(label: "net")
-    private var listener: NWListener!
+    private var listener: NWListener?
+    private let port: UInt16
+    private let params: NWParameters
     private var conn: NWConnection?
+    private var lastRx: UInt64 = 0      // 最近一次收到接收端消息的时间
+    private var lastTx: UInt64 = 0      // 最近一次发出数据的时间
+    private var heartbeat: DispatchSourceTimer?
+    private var sleepAssertion: IOPMAssertionID = 0
+
+    /// 有接收端连着时阻止 Mac 因「闲置」而关屏/休眠（用户看的是 Windows 上的画面，Mac 会误以为没人在用）；
+    /// 手动休眠（合盖、菜单里选睡眠）不受影响，唤醒后会自动恢复串流
+    private func setKeepAwake(_ on: Bool) {
+        if on && sleepAssertion == 0 {
+            IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleDisplaySleep as CFString,
+                                        IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                        "ScreenStream streaming to Windows" as CFString, &sleepAssertion)
+        } else if !on && sleepAssertion != 0 {
+            IOPMAssertionRelease(sleepAssertion)
+            sleepAssertion = 0
+        }
+    }
     private var outstanding = 0          // 已提交编码、还没收到"解码完成"ACK 的帧数（覆盖 编码+网络+解码 整条流水线）
     private var lastAck: UInt64 = 0
     var onAck: ((UInt32, UInt64) -> Void)?
@@ -89,11 +111,53 @@ final class Server {
         self.maxInFlight = maxInFlight
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
-        let params = NWParameters(tls: nil, tcp: tcp)
+        params = NWParameters(tls: nil, tcp: tcp)
         params.serviceClass = .interactiveVideo
-        listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
-        listener.newConnectionHandler = { [weak self] c in self?.accept(c) }
-        listener.start(queue: queue)
+        self.port = port
+        try startListener()
+        let hb = DispatchSource.makeTimerSource(queue: queue)
+        hb.setEventHandler { [weak self] in self?.tick() }
+        hb.schedule(deadline: .now() + 1, repeating: 1)
+        hb.resume()
+        heartbeat = hb
+    }
+
+    /// 休眠唤醒 / 网卡重新插拔后监听可能失效，失效就 1 秒后重建
+    private func startListener() throws {
+        let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
+        l.newConnectionHandler = { [weak self] c in self?.accept(c) }
+        l.stateUpdateHandler = { [weak self, weak l] st in
+            guard let self, let l, case .failed(let e) = st else { return }
+            print("监听失效（\(e)），1 秒后重建")
+            l.cancel()
+            self.queue.asyncAfter(deadline: .now() + 1) { self.retryListener() }
+        }
+        l.start(queue: queue)
+        listener = l
+    }
+
+    private func retryListener() {
+        do { try startListener(); print("监听已恢复") } catch {
+            queue.asyncAfter(deadline: .now() + 1) { self.retryListener() }
+        }
+    }
+
+    /// 每秒：检测接收端是否还活着；空闲时发心跳，让接收端能区分「画面没变化」和「连接已断」
+    private func tick() {
+        guard let c = conn, case .ready = c.state else { return }
+        if nowUs() - lastRx > 5_000_000 {
+            print("接收端 5 秒无响应（可能休眠或断网），断开并等待重连")
+            c.cancel()
+            conn = nil
+            setKeepAwake(false)
+            return
+        }
+        if nowUs() - lastTx > 1_000_000 {
+            var d = Data()
+            d.appendLE(UInt32(0)); d.appendLE(UInt32(2)); d.appendLE(nowUs())
+            c.send(content: d, completion: .idempotent)
+            lastTx = nowUs()
+        }
     }
 
     func setHello(codecHEVC: Bool, width: Int, height: Int) {
@@ -107,16 +171,20 @@ final class Server {
         conn = c
         outstanding = 0
         lastAck = nowUs()
+        lastRx = nowUs()
+        lastTx = nowUs()
         c.stateUpdateHandler = { [weak self, weak c] st in
             guard let self, let c else { return }
             switch st {
             case .ready:
                 print("客户端已连接: \(c.endpoint)")
+                self.setKeepAwake(true)
                 c.send(content: self.hello, completion: .idempotent)
                 self.readAcks(c)
                 self.onClientReady?()
             case .failed, .cancelled:
                 if self.conn === c { self.conn = nil; print("客户端断开") }
+                if self.conn == nil { self.setKeepAwake(false) }
             default: break
             }
         }
@@ -127,6 +195,7 @@ final class Server {
         c.receive(minimumIncompleteLength: 16, maximumLength: 16) { [weak self] data, _, done, err in
             guard let self, self.conn === c else { return }
             if let d = data, d.count == 16 {
+                self.lastRx = nowUs()
                 let type = d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian }
                 let ts = d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt64.self).littleEndian }
                 switch type {
@@ -135,7 +204,7 @@ final class Server {
                     self.onAck?(type, ts)
                 case 2: self.onAck?(type, ts)
                 case 3: self.onKeyRequest?()
-                default: break
+                default: break // 4 = 心跳
                 }
             }
             if !done && err == nil { self.readAcks(c) }
@@ -162,6 +231,7 @@ final class Server {
         queue.async {
             guard let c = self.conn else { return }
             c.send(content: data, completion: .idempotent)
+            self.lastTx = nowUs()
         }
     }
 }
@@ -310,6 +380,9 @@ final class Capturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var needKey = true
     private let q = DispatchQueue(label: "capture", qos: .userInteractive)
     var stream: SCStream?
+    private var target: (id: CGDirectDisplayID, w: Int, h: Int, fps: Int)?
+    private var restarting = false
+    var beforeRestart: (() -> Void)?   // 重启采集前调用（虚拟屏借此重新确认分辨率）
 
     // 统计
     private var statFrames = 0, statDropped = 0, statBytes = 0, statEncUs: UInt64 = 0
@@ -355,6 +428,7 @@ final class Capturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func start(display: SCDisplay, width: Int, height: Int, fps: Int) async throws {
+        target = (display.displayID, width, height, fps)
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let cfg = SCStreamConfiguration()
         cfg.width = width
@@ -409,7 +483,38 @@ final class Capturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        print("采集停止: \(error.localizedDescription)"); exit(1)
+        print("采集中断: \(error.localizedDescription)，自动重启采集")
+        restart(after: 1)
+    }
+
+    /// 重启采集（采集被系统中断、系统/屏幕唤醒时调用）；失败则每秒重试，直到屏幕重新可用
+    func restart(after delay: Double) {
+        q.async {
+            guard !self.restarting, let t = self.target else { return }
+            self.restarting = true
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1e9))
+                try? await self.stream?.stopCapture()
+                self.stream = nil
+                var tries = 0
+                while true {
+                    self.beforeRestart?()
+                    if let c = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                       let d = c.displays.first(where: { $0.displayID == t.id }),
+                       (try? await self.start(display: d, width: t.w, height: t.h, fps: t.fps)) != nil {
+                        break
+                    }
+                    tries += 1
+                    if tries == 1 { print("屏幕暂不可用，每秒重试…") }
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+                print("采集已恢复")
+                self.q.async {
+                    self.restarting = false
+                    self.lock.lock(); self.needKey = true; self.lock.unlock() // 下一帧发关键帧
+                }
+            }
+        }
     }
 }
 
@@ -446,21 +551,28 @@ final class VirtualScreen {
         settings.modes = [CGVirtualDisplayMode(width: UInt(width), height: UInt(height), refreshRate: CGFloat(refresh))]
         guard vd.apply(settings) else { throw err("虚拟屏设置失败") }
 
+        self.width = width; self.height = height; self.scale = scale
         // 新屏幕上线需要一点时间；上线后主动切到目标模式（系统默认选的不一定是 HiDPI 那个）
-        let id = vd.displayID
+        guard let cur = ensureMode(tries: 40) else { throw err("虚拟屏没有切换到 \(width)x\(height)\(hidpi ? " HiDPI" : "")") }
+        print("已创建虚拟屏: 看起来像 \(width)x\(height)，实际 \(cur.pixelWidth)x\(cur.pixelHeight) 像素 @\(Int(cur.refreshRate))Hz")
+    }
+
+    private var width = 0, height = 0, scale = 1
+
+    /// 确保虚拟屏处于目标模式（创建时、以及休眠唤醒后系统可能把模式改掉时调用）
+    @discardableResult
+    func ensureMode(tries: Int = 10) -> CGDisplayMode? {
+        let id = display.displayID
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
-        for _ in 0..<40 {
+        for _ in 0..<tries {
+            if let cur = CGDisplayCopyDisplayMode(id), cur.width == width, cur.pixelWidth == width * scale { return cur }
             let modes = (CGDisplayCopyAllDisplayModes(id, opts) as? [CGDisplayMode]) ?? []
             if let m = modes.first(where: { $0.width == width && $0.height == height && $0.pixelWidth == width * scale }) {
                 CGDisplaySetDisplayMode(id, m, nil)
             }
-            if let cur = CGDisplayCopyDisplayMode(id), cur.width == width, cur.pixelWidth == width * scale {
-                print("已创建虚拟屏: 看起来像 \(width)x\(height)，实际 \(cur.pixelWidth)x\(cur.pixelHeight) 像素 @\(Int(cur.refreshRate))Hz")
-                return
-            }
             usleep(100_000)
         }
-        throw err("虚拟屏没有切换到 \(width)x\(height)\(hidpi ? " HiDPI" : "")")
+        return nil
     }
 }
 
@@ -472,6 +584,7 @@ setlinebuf(stdout)
 var opt = Options.parse()
 var capturer: Capturer?
 var virtualScreen: VirtualScreen?
+var signalSources: [DispatchSourceSignal] = []
 
 Task {
     do {
@@ -526,6 +639,21 @@ Task {
         let cap = Capturer(encoder: enc, server: server)
         try await cap.start(display: d, width: w, height: h, fps: opt.fps)
         capturer = cap
+        if let vs = virtualScreen { cap.beforeRestart = { vs.ensureMode() } }
+        // 系统或屏幕唤醒后主动重启采集（唤醒后旧的采集流经常不再出帧）
+        let wsnc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            wsnc.addObserver(forName: name, object: nil, queue: nil) { n in
+                print(n.name == NSWorkspace.didWakeNotification ? "系统已唤醒，重启采集" : "屏幕已唤醒，重启采集")
+                cap.restart(after: 2)
+            }
+        }
+        // kill -USR1 <pid> 也可以手动重启采集
+        signal(SIGUSR1, SIG_IGN)
+        let usr1 = DispatchSource.makeSignalSource(signal: SIGUSR1)
+        usr1.setEventHandler { print("收到 SIGUSR1，重启采集"); cap.restart(after: 0) }
+        usr1.resume()
+        signalSources.append(usr1)
         print("\(virtualScreen != nil ? "采集虚拟屏" : "采集显示器 [\(opt.display)]") \(w)x\(h)，监听 TCP \(opt.port)，等待 Windows 端连接…")
     } catch {
         print("启动失败: \(error.localizedDescription)")

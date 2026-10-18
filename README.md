@@ -16,6 +16,7 @@ ScreenCaptureKit ──► VideoToolbox 硬件 HEVC ──► TCP ──► FFmp
 - **全硬件链路**：Mac 用 VideoToolbox 硬件 HEVC 编码；Windows 用 D3D11VA 硬解，解码表面在显卡里直接拷贝 + 着色器转 RGB，不经过内存。
 - **不排队**：Windows 每解码完一帧回传 ACK，Mac 限制整条流水线（编码 + 网络 + 解码）最多 2 帧在途，接收端跟不上时在**编码前**丢帧（不破坏参考帧链），延迟不会累积。
 - **自动恢复**：Windows 解码出错时自动请求关键帧，一两帧内恢复。
+- **休眠 / 断线自动重连**：两端每秒互发心跳，任意一端休眠、断网后都能检测到；唤醒后 Mac 自动重启采集（虚拟屏保留）、Windows 自动重连，无需手动重启程序。
 - **自带延迟测量**：时间戳由 Mac 发出、Windows 原样回传，Mac 用自己的时钟算出「采集 → Windows 显示」的真实延迟，无需两台机器对时。
 - **内置虚拟屏**：无需 BetterDisplay 等第三方软件，直接创建任意 16:9 / 16:10 分辨率、可选 HiDPI、60–240Hz 的虚拟屏来串流，停止时自动移除。
 - **易用**：Mac 双击启动器选择现有屏幕或创建虚拟屏、选择帧率；Windows 双击 exe 输入 IP、选窗口化/全屏（都会记住）。
@@ -146,14 +147,23 @@ Mac 每秒输出一行状态：
 - **帧率上限**：M2 HEVC 编码约 3K ≈ 8 ms/帧、4K ≈ 12.6 ms/帧，分别约对应 120fps / 75fps 的上限，超出时自动丢帧，不会累积延迟。现有屏幕的帧率不超过它的刷新率。
 - 也可以不用虚拟屏：外接 4K 屏设为「看起来像 1920×1080」，采集到的就是 3840×2160。
 
+## 休眠与断线
+
+- 两端每秒互发心跳：Windows 3 秒收不到任何数据即重连（连接超时 2 秒，持续重试）；Mac 5 秒收不到接收端消息即断开旧连接、等待新连接。
+- Mac 休眠 / 屏幕休眠后唤醒：sender 不退出、虚拟屏保留，自动重启采集并补发关键帧；网卡重新初始化导致监听失效时自动重建。
+- Windows 休眠后唤醒：自动重连；若显卡设备被重置（D3D device removed），receiver 会用相同参数自动重启自己。
+- 有接收端连着时，两端都不会因为「闲置」而自动关屏/休眠（Mac 用 IOPM assertion，Windows 用 `SetThreadExecutionState`，与视频播放器相同）；断开后恢复正常。手动休眠（合盖、开始菜单睡眠）不受影响。
+- 手动重启 Mac 端采集：`kill -USR1 <sender 的 pid>`。
+
 ## 协议
 
 TCP，小端序：
 
 ```
 Mac → Win   Hello : "SSTR" | u32 codec (0=H.264, 1=HEVC) | u32 width | u32 height
-Mac → Win   Frame : u32 len | u32 flags (bit0 = keyframe) | u64 captureTimeUs | Annex-B 码流 (len 字节)
-Win → Mac   Ack   : u32 type (1=解码完成, 2=已显示, 3=请求关键帧) | u32 0 | u64 captureTimeUs
+Mac → Win   Frame : u32 len | u32 flags (bit0 = keyframe, bit1 = 心跳) | u64 captureTimeUs | Annex-B 码流 (len 字节)
+                    心跳: len = 0, flags = 2，1 秒内没发过帧时发送
+Win → Mac   Ack   : u32 type (1=解码完成, 2=已显示, 3=请求关键帧, 4=心跳) | u32 0 | u64 captureTimeUs
 ```
 
 ## 常见问题

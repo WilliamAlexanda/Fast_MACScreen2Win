@@ -36,6 +36,7 @@ extern "C" {
 
 static std::atomic<bool> g_quit{false};
 static std::atomic<bool> g_fatal{false};
+static std::atomic<bool> g_connected{false}; // 解码线程写，主线程据此更新标题、阻止系统休眠
 static bool g_interactive = false;
 static Uint32 g_frameEvent;
 
@@ -115,13 +116,29 @@ static SOCKET connectTo(const char* host, const char* port) {
     for (addrinfo* a = res; a; a = a->ai_next) {
         s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (s == INVALID_SOCKET) continue;
-        if (connect(s, a->ai_addr, (int)a->ai_addrlen) == 0) break;
+        // 非阻塞 connect + 2 秒超时（Mac 休眠时默认的 connect 要等 20 多秒）
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        bool ok = connect(s, a->ai_addr, (int)a->ai_addrlen) == 0;
+        if (!ok && WSAGetLastError() == WSAEWOULDBLOCK) {
+            fd_set w, e;
+            FD_ZERO(&w); FD_SET(s, &w);
+            FD_ZERO(&e); FD_SET(s, &e);
+            timeval tv{2, 0};
+            ok = select(0, nullptr, &w, &e, &tv) > 0 && FD_ISSET(s, &w);
+        }
+        nb = 0;
+        ioctlsocket(s, FIONBIO, &nb);
+        if (ok) break;
         closesocket(s); s = INVALID_SOCKET;
     }
     freeaddrinfo(res);
     if (s != INVALID_SOCKET) {
         int one = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&one, sizeof one);
+        // Mac 每秒至少发一个心跳；3 秒什么都收不到 = 对方休眠/断网（这种情况下不会收到 FIN，recv 会永远阻塞）
+        DWORD ms = 3000;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&ms, sizeof ms);
     }
     return s;
 }
@@ -133,15 +150,23 @@ static void netDecodeThread(std::string host, std::string port, AVBufferRef* hwd
     AVPacket* pkt = av_packet_alloc();
     AVFrame* hw = av_frame_alloc();
 
+    int attempts = 0;
     while (!g_quit) {
-        printf("连接 %s:%s ...\n", host.c_str(), port.c_str());
+        if (attempts++ == 0) printf("连接 %s:%s ...\n", host.c_str(), port.c_str());
+        else if (attempts == 3) printf("暂时连不上，Mac 可能在休眠或 sender 没有运行，会一直自动重试…\n");
         SOCKET s = connectTo(host.c_str(), port.c_str());
         if (s == INVALID_SOCKET) { std::this_thread::sleep_for(std::chrono::seconds(1)); continue; }
 
         uint8_t hello[16];
-        if (!recvAll(s, hello, 16) || memcmp(hello, "SSTR", 4) != 0) { closesocket(s); continue; }
+        if (!recvAll(s, hello, 16) || memcmp(hello, "SSTR", 4) != 0) {
+            closesocket(s);
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            continue;
+        }
+        attempts = 0;
         bool hevc = rd32(hello + 4) == 1;
         { std::lock_guard<std::mutex> lk(g_sockMtx); g_sock = s; }
+        g_connected = true;
         printf("已连接: %s %ux%u\n", hevc ? "HEVC" : "H.264", rd32(hello + 8), rd32(hello + 12));
 
         const AVCodec* codec = avcodec_find_decoder(hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
@@ -157,7 +182,8 @@ static void netDecodeThread(std::string host, std::string port, AVBufferRef* hwd
         uint8_t hdr[16];
         while (!g_quit && recvAll(s, hdr, 16)) {
             uint32_t len = rd32(hdr);
-            if (len > (64u << 20)) break;
+            if (rd32(hdr + 4) & 2) continue; // 心跳（len=0）
+            if (len == 0 || len > (64u << 20)) break;
             buf.resize(len + AV_INPUT_BUFFER_PADDING_SIZE);
             if (!recvAll(s, buf.data(), (int)len)) break;
             memset(buf.data() + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
@@ -195,10 +221,13 @@ static void netDecodeThread(std::string host, std::string port, AVBufferRef* hwd
             sendAck(1, capUs); // 每个包都回 ACK（无 B 帧，一包一帧）
             if (got == 0) requestKeyframe(); // 一包没解出一帧 = 出错了
         }
+        bool timedOut = WSAGetLastError() == WSAETIMEDOUT;
         { std::lock_guard<std::mutex> lk(g_sockMtx); g_sock = INVALID_SOCKET; }
+        g_connected = false;
         closesocket(s);
         avcodec_free_context(&ctx);
-        printf("连接断开，重连中...\n");
+        if (!g_quit)
+            printf(timedOut ? "3 秒没有收到 Mac 的数据（可能休眠或断网），自动重连…\n" : "连接断开，自动重连…\n");
     }
     av_frame_free(&hw);
     av_packet_free(&pkt);
@@ -366,7 +395,7 @@ static void resizeSwap() {
 }
 
 // f 非空：先把解码表面拷到本地纹理（显卡内部拷贝）；然后绘制并呈现
-static void render(AVFrame* f, bool vsync) {
+static HRESULT render(AVFrame* f, bool vsync) {
     d3dLock(nullptr);
     if (f) {
         if (ensureTex(f->width, f->height)) {
@@ -400,9 +429,29 @@ static void render(AVFrame* f, bool vsync) {
         ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
         g_ctx->PSSetShaderResources(0, 2, none);
     }
-    g_swap->Present(vsync ? 1 : 0, (!vsync && g_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    HRESULT hr = g_swap->Present(vsync ? 1 : 0, (!vsync && g_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0);
     d3dUnlock(nullptr);
+    return hr;
 }
+
+// 显卡设备丢失（休眠唤醒、驱动重置）后 D3D/解码器都无法继续使用，最稳妥的恢复方式是用同样的参数重启自己
+static void relaunchSelf(const std::string& host, const std::string& port, bool vsync, bool fullscreen) {
+    printf("显卡设备已重置（可能是休眠唤醒导致），程序自动重启…\n");
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::string args = host + ":" + port + (fullscreen ? " --fullscreen" : "") + (vsync ? " --vsync" : "");
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" ";
+    for (char c : args) cmd += (wchar_t)c;
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+
+static bool deviceLost(HRESULT hr) { return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET; }
 
 // ---------------------------------------------------------------- main
 
@@ -525,9 +574,30 @@ int main(int argc, char** argv) {
     int frames = 0;
     auto statT = std::chrono::steady_clock::now();
     double renderMs = 0;
-    int titleW = 0, titleH = 0;
+    int fw = 0, fh = 0;
+    std::string title;
+    bool wasConnected = false;
+    auto lastBeat = std::chrono::steady_clock::now();
 
     while (!g_quit) {
+        // ---- 每轮（至少每 100ms）：心跳、标题、防休眠、显卡设备检查
+        auto now0 = std::chrono::steady_clock::now();
+        if (now0 - lastBeat >= std::chrono::seconds(1)) {
+            lastBeat = now0;
+            if (g_connected) sendAck(4, 0); // 让 Mac 知道我们还在（Mac 5 秒收不到就会断开）
+            if (deviceLost(g_dev->GetDeviceRemovedReason()))
+                relaunchSelf(host, port, vsync, SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP);
+        }
+        bool connected = g_connected;
+        if (connected != wasConnected) {
+            wasConnected = connected;
+            // 串流期间阻止 Windows 自动休眠/关屏（与视频播放器相同）；断开后恢复正常
+            SetThreadExecutionState(connected ? (ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) : ES_CONTINUOUS);
+        }
+        std::string t = connected ? (fw ? "ScreenStream " + std::to_string(fw) + "x" + std::to_string(fh) : "ScreenStream 已连接")
+                                  : "ScreenStream - 正在连接 " + host + " …";
+        if (t != title) { title = t; SDL_SetWindowTitle(win, title.c_str()); }
+
         SDL_Event ev;
         if (!SDL_WaitEventTimeout(&ev, 100)) continue;
         bool resized = false;
@@ -556,7 +626,8 @@ int main(int argc, char** argv) {
 
         if (resized) {
             resizeSwap();
-            if (!haveFrame) render(nullptr, vsync);
+            if (!haveFrame && deviceLost(render(nullptr, vsync)))
+                relaunchSelf(host, port, vsync, SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP);
         }
         if (!haveFrame) continue;
         haveFrame = false;
@@ -570,16 +641,14 @@ int main(int argc, char** argv) {
 
         auto t0 = std::chrono::steady_clock::now();
         uint64_t capUs = (uint64_t)f->pts;
-        int fw = f->width, fh = f->height;
-        render(f, vsync);
+        fw = f->width;
+        fh = f->height;
+        HRESULT phr = render(f, vsync);
         av_frame_free(&f);
+        if (deviceLost(phr)) relaunchSelf(host, port, vsync, SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP);
         sendAck(2, capUs);
         renderMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         frames++;
-        if (fw != titleW || fh != titleH) {
-            titleW = fw; titleH = fh;
-            SDL_SetWindowTitle(win, ("ScreenStream " + std::to_string(fw) + "x" + std::to_string(fh)).c_str());
-        }
 
         auto now = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(now - statT).count();
