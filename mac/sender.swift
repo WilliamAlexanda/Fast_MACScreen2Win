@@ -13,6 +13,8 @@ import CoreMedia
 import CoreVideo
 import IOKit.pwr_mgt
 import Foundation
+import Metal
+import MetalPerformanceShaders
 import Network
 import ScreenCaptureKit
 import VideoToolbox
@@ -35,6 +37,12 @@ struct Options {
     var noCap = false   // 默认超过 4K 像素数时缩到 4K（M2 编码 5K 跟不上 60fps）
     var maxInFlight = 2 // 已发送但 Windows 尚未解码完成的帧数上限，超过就丢采集帧（不会破坏参考帧链）
 
+    // --imac：5K iMac 接收端（imac/receiver.swift）专用的分块模式
+    var imac = false
+    var cols = 4, rows = 4
+    var motionW = 3200, motionH = 1800
+    var displaySet = false
+
     static func parse() -> Options {
         var o = Options()
         var it = CommandLine.arguments.dropFirst().makeIterator()
@@ -42,7 +50,14 @@ struct Options {
             func next() -> String { it.next() ?? "" }
             switch a {
             case "--port": o.port = UInt16(next()) ?? o.port
-            case "--display": o.display = Int(next()) ?? 0
+            case "--display": o.display = Int(next()) ?? 0; o.displaySet = true
+            case "--imac": o.imac = true
+            case "--tiles":
+                let p = next().split(separator: "x").compactMap { Int($0) }
+                if p.count == 2, p[0] > 0, p[1] > 0, p[0] * p[1] <= 32 { o.cols = p[0]; o.rows = p[1] }
+            case "--motion":
+                let p = next().split(separator: "x").compactMap { Int($0) }
+                if p.count == 2 { o.motionW = p[0] & ~1; o.motionH = p[1] & ~3 }
             case "--fps": o.fps = Int(next()) ?? 60
             case "--bitrate": o.bitrateMbps = Int(next()) ?? o.bitrateMbps
             case "--link": o.linkMbps = Int(next()) ?? o.linkMbps
@@ -64,9 +79,15 @@ struct Options {
                 用法: sender [--port 9999] [--display N] [--fps 65] [--bitrate 200] [--link 1000] [--h264]
                              [--size 3840x2160] [--max-inflight 2] [--llrc] [--no-cap] [--list]
                              [--virtual 1920x1080 [--hidpi] [--refresh 65]]
+                5K iMac: sender --imac [--tiles 4x4] [--motion 3200x1800]   （默认自动创建 2560x1440 HiDPI 虚拟屏）
                 """)
                 exit(a == "-h" || a == "--help" ? 0 : 1)
             }
+        }
+        if o.imac {
+            if o.virtualW == 0 && !o.displaySet { o.virtualW = 2560; o.virtualH = 1440; o.hidpi = true }
+            o.noCap = true
+            if !CommandLine.arguments.contains("--fps") { o.fps = 60 }
         }
         return o
     }
@@ -102,6 +123,7 @@ final class Server {
     private var outstanding = 0          // 已提交编码、还没收到"解码完成"ACK 的帧数（覆盖 编码+网络+解码 整条流水线）
     private var lastAck: UInt64 = 0
     var onAck: ((UInt32, UInt64) -> Void)?
+    var onDecodeUs: ((UInt32) -> Void)?     // iMac 接收端在解码 ACK 里附带的本机耗时
     private var hello = Data()
     var onClientReady: (() -> Void)?
     var onKeyRequest: (() -> Void)?
@@ -166,6 +188,8 @@ final class Server {
         queue.sync { hello = d }
     }
 
+    func setHello(raw: Data) { queue.sync { hello = raw } }
+
     private func accept(_ c: NWConnection) {
         conn?.cancel()
         conn = c
@@ -197,9 +221,11 @@ final class Server {
             if let d = data, d.count == 16 {
                 self.lastRx = nowUs()
                 let type = d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian }
+                let extra = d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian }
                 let ts = d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt64.self).littleEndian }
                 switch type {
                 case 1:
+                    self.onDecodeUs?(extra)
                     self.outstanding = max(0, self.outstanding - 1); self.lastAck = nowUs()
                     self.onAck?(type, ts)
                 case 2: self.onAck?(type, ts)
@@ -576,13 +602,431 @@ final class VirtualScreen {
     }
 }
 
+// MARK: - 5K iMac 分块模式（--imac）
+//
+// M2 的 H.264 编码 5K 整帧约 35ms，跟不上 60fps；iMac 核显硬解 5K 只要约 7ms。所以：
+//   - 画面切成 cols x rows 块，每块一路独立的 H.264，只编码有变化的块（SCK dirtyRects）→ 原生 5K、低延迟
+//   - 变化的块太多、一帧编不完时，改发一帧缩小的整屏（motion 流），只更新变化的块；停下来后立刻用原生分辨率补清晰
+//   - 鼠标不进视频，单独发位置和图案，由接收端叠加
+//
+// 协议 (little-endian): Hello "SSTT" u32 version(1) u32 width u32 height u32 cols u32 rows
+//   包头 16 字节与普通模式相同: u32 payloadLen u32 flags u64 captureUs；flags: 1=关键帧 2=心跳(没有扩展头) 4=鼠标位置 8=鼠标图案 16=空包(该块本帧被编码器跳过)
+//   扩展头 16 字节: 视频 u32 frameId, u16 streamId, u16 本帧包数, u32 motion 更新哪些块(掩码), u32 0
+//                  鼠标位置 i32 x, i32 y, u32 可见, u32 0；鼠标图案 u32 w, u32 h, i32 hotX, i32 hotY（payload = 预乘 RGBA）
+//   视频 payload: 关键帧先放 u32 参数集个数 + [u32 长度 + 内容]...，然后是 AVCC（4 字节长度前缀）
+//   streamId = 块序号；cols*rows 和 cols*rows+1 是 motion 流的上半、下半。ACK 与普通模式相同
+
+private func tiledPacket(flags: UInt32, ts: UInt64, ext: (UInt32, UInt32, UInt32, UInt32), payload: Int, fill: (UnsafeMutableRawPointer) -> Void) -> Data {
+    var d = Data(count: 32 + payload)
+    d.withUnsafeMutableBytes { b in
+        b.storeBytes(of: UInt32(payload).littleEndian, toByteOffset: 0, as: UInt32.self)
+        b.storeBytes(of: flags.littleEndian, toByteOffset: 4, as: UInt32.self)
+        b.storeBytes(of: ts.littleEndian, toByteOffset: 8, as: UInt64.self)
+        b.storeBytes(of: ext.0.littleEndian, toByteOffset: 16, as: UInt32.self)
+        b.storeBytes(of: ext.1.littleEndian, toByteOffset: 20, as: UInt32.self)
+        b.storeBytes(of: ext.2.littleEndian, toByteOffset: 24, as: UInt32.self)
+        b.storeBytes(of: ext.3.littleEndian, toByteOffset: 28, as: UInt32.self)
+        if payload > 0 { fill(b.baseAddress! + 32) }
+    }
+    return d
+}
+
+/// 一路 H.264（一个块，或 motion 整屏）
+final class TileEncoder {
+    let width: Int, height: Int
+    let buffer: CVPixelBuffer       // 编码输入，GPU 拷贝进来；同一时刻只编一帧，所以一个就够
+    let luma: MTLTexture, chroma: MTLTexture
+    private let refs: [CVMetalTexture]
+    private let session: VTCompressionSession
+    var started = false             // 发过关键帧没有
+
+    init(width: Int, height: Int, fps: Int, mbps: Int, cache: CVMetalTextureCache) throws {
+        self.width = width; self.height = height
+        var pb: CVPixelBuffer?
+        CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                            [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary, kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &pb)
+        guard let pb else { throw err("创建编码缓冲失败") }
+        for (k, v) in [(kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+                       (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2),
+                       (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2)] {
+            CVBufferSetAttachment(pb, k, v, .shouldPropagate)
+        }
+        buffer = pb
+        guard let y = planeTexture(cache, pb, 0, write: true), let c = planeTexture(cache, pb, 1, write: true) else { throw err("创建编码纹理失败") }
+        luma = y.0; chroma = c.0; refs = [y.1, c.1]
+
+        var s: VTCompressionSession?
+        let st = VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height), codecType: kCMVideoCodecType_H264,
+            encoderSpecification: [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary,
+            imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &s)
+        guard st == noErr, let s else { throw err("无法创建硬件编码器 \(width)x\(height) (\(st))") }
+        let props: [CFString: Any] = [
+            kVTCompressionPropertyKey_RealTime: true,
+            kVTCompressionPropertyKey_AllowFrameReordering: false,
+            kVTCompressionPropertyKey_ProfileLevel: kVTProfileLevel_H264_High_AutoLevel,
+            kVTCompressionPropertyKey_AverageBitRate: mbps * 1_000_000,
+            kVTCompressionPropertyKey_ExpectedFrameRate: fps,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval: fps * 36000,
+            kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: true,
+            kVTCompressionPropertyKey_ColorPrimaries: kCVImageBufferColorPrimaries_ITU_R_709_2,
+            kVTCompressionPropertyKey_TransferFunction: kCVImageBufferTransferFunction_ITU_R_709_2,
+            kVTCompressionPropertyKey_YCbCrMatrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+        ]
+        for (k, v) in props { VTSessionSetProperty(s, key: k, value: v as CFTypeRef) }
+        VTCompressionSessionPrepareToEncodeFrames(s)
+        session = s
+    }
+
+    deinit { VTCompressionSessionInvalidate(session) }
+
+    /// done 的参数：完整的包；nil = 这一帧被编码器丢弃或出错
+    func encode(pts: CMTime, ts: UInt64, key: Bool, ext: (UInt32, UInt32, UInt32, UInt32), done: @escaping (Data?) -> Void) {
+        let fp: CFDictionary? = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        let st = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid,
+                                                 frameProperties: fp, infoFlagsOut: nil) { status, _, sb in
+            guard status == noErr, let sb, let bb = CMSampleBufferGetDataBuffer(sb), let fmt = CMSampleBufferGetFormatDescription(sb) else { done(nil); return }
+            var isKey = true
+            if let att = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
+               let notSync = att.first?[kCMSampleAttachmentKey_NotSync] as? Bool { isKey = !notSync }
+            var sets: [(UnsafePointer<UInt8>, Int)] = []
+            if isKey {
+                var count = 0
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil,
+                    parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
+                for i in 0..<count {
+                    var p: UnsafePointer<UInt8>?; var n = 0
+                    CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: &p,
+                        parameterSetSizeOut: &n, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                    if let p { sets.append((p, n)) }
+                }
+            }
+            let len = CMBlockBufferGetDataLength(bb)
+            let head = isKey ? 4 + sets.reduce(0) { $0 + 4 + $1.1 } : 0
+            done(tiledPacket(flags: isKey ? 1 : 0, ts: ts, ext: ext, payload: head + len) { p in
+                var o = 0
+                if isKey {
+                    p.storeBytes(of: UInt32(sets.count).littleEndian, as: UInt32.self); o = 4
+                    for (sp, n) in sets {
+                        withUnsafeBytes(of: UInt32(n).littleEndian) { (p + o).copyMemory(from: $0.baseAddress!, byteCount: 4) }
+                        (p + o + 4).copyMemory(from: sp, byteCount: n); o += 4 + n
+                    }
+                }
+                CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: len, destination: p + o)
+            })
+        }
+        if st != noErr { done(nil) }
+    }
+}
+
+private func planeTexture(_ cache: CVMetalTextureCache, _ pb: CVPixelBuffer, _ plane: Int, write: Bool) -> (MTLTexture, CVMetalTexture)? {
+    var t: CVMetalTexture?
+    let usage: MTLTextureUsage = write ? [.shaderRead, .shaderWrite] : [.shaderRead]
+    CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, [kCVMetalTextureUsage: usage.rawValue] as CFDictionary,
+        plane == 0 ? .r8Unorm : .rg8Unorm, CVPixelBufferGetWidthOfPlane(pb, plane), CVPixelBufferGetHeightOfPlane(pb, plane), plane, &t)
+    guard let t, let m = CVMetalTextureGetTexture(t) else { return nil }
+    return (m, t)
+}
+
+final class TileStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let server: Server
+    private let q = DispatchQueue(label: "tiles", qos: .userInteractive)   // 下面所有状态只在 q 上访问
+    private let width: Int, height: Int, cols: Int, rows: Int, fps: Int
+    private let tiles: [TileEncoder], motion: [TileEncoder]     // motion 分上下两半：编前半时后半在排队，前半已在传输/解码
+    private let gpu: MTLCommandQueue, scaler: MPSImageBilinearScale
+    private let cache: CVMetalTextureCache
+    private let displayID: CGDirectDisplayID
+    private var stream: SCStream?
+    private var restarting = false
+    var beforeRestart: (() -> Void)?
+
+    private var latest: CVPixelBuffer?, latestTs: UInt64 = 0
+    private var dirty: UInt32 = 0           // 有新内容、还没发出去的块
+    private var stale: UInt32 = 0           // 接收端上显示的是 motion 低清内容、等着补清晰的块
+    private var lastChange: [UInt64]
+    private var encoding = false, needKey = true, wakeScheduled = false
+    private var frameId: UInt32 = 0
+    private var tileCostMs = 2.6            // 每块编码耗时（滑动平均），决定一帧最多编几块
+    private let all: UInt32
+
+    // 统计
+    private let statLock = NSLock()
+    private var nCap = 0, nNative = 0, nMotion = 0, nTiles = 0, bytes = 0, encMs = 0.0, gpuMs = 0.0, rxMs = 0.0, dec: [Double] = [], shown: [Double] = []
+    private var statStart = nowUs()
+    private var timers: [DispatchSourceTimer] = []
+
+    init(server: Server, displayID: CGDirectDisplayID, width: Int, height: Int, opt: Options) throws {
+        guard let dev = MTLCreateSystemDefaultDevice(), let gq = dev.makeCommandQueue() else { throw err("没有可用的 Metal 设备") }
+        var c: CVMetalTextureCache?
+        CVMetalTextureCacheCreate(nil, nil, dev, nil, &c)
+        guard let cache = c else { throw err("创建纹理缓存失败") }
+        guard width % (opt.cols * 2) == 0, height % (opt.rows * 2) == 0 else { throw err("\(width)x\(height) 不能均分成 \(opt.cols)x\(opt.rows) 块") }
+        self.server = server; self.displayID = displayID; self.width = width; self.height = height
+        cols = opt.cols; rows = opt.rows; fps = opt.fps; gpu = gq; self.cache = cache
+        scaler = MPSImageBilinearScale(device: dev)
+        let n = opt.cols * opt.rows
+        all = n == 32 ? .max : (1 << UInt32(n)) - 1
+        lastChange = Array(repeating: 0, count: n)
+        let tw = width / opt.cols, th = height / opt.rows
+        tiles = try (0..<n).map { _ in try TileEncoder(width: tw, height: th, fps: opt.fps, mbps: max(20, 800 / n), cache: cache) }
+        motion = try (0..<2).map { _ in try TileEncoder(width: opt.motionW, height: opt.motionH / 4 * 2, fps: opt.fps, mbps: opt.bitrateMbps / 2, cache: cache) }
+        super.init()
+        print("iMac 分块模式: \(width)x\(height) = \(cols)x\(rows) 块 \(tw)x\(th)，大面积变化时临时用 \(opt.motionW)x\(opt.motionH)")
+
+        var h = Data("SSTT".utf8)
+        for v in [1, width, height, cols, rows] { h.appendLE(UInt32(v)) }
+        server.setHello(raw: h)
+        let resync = { [weak self] in
+            guard let self else { return }
+            self.q.async { self.needKey = true; self.dirty = self.all; self.motion.forEach { $0.started = false }; self.cursorSeed = -1; self.lastCursor = nil; self.kick() }
+        }
+        server.onClientReady = resync
+        server.onKeyRequest = { print("接收端解码出错，重发关键帧"); resync() }
+        server.onAck = { [weak self] type, ts in
+            guard let self else { return }
+            let ms = Double(nowUs() &- ts) / 1000
+            if ms < 10_000 { self.statLock.lock(); if type == 1 { self.dec.append(ms) } else { self.shown.append(ms) }; self.statLock.unlock() }
+            if type == 1 { self.q.async { self.kick() } }
+        }
+        server.onDecodeUs = { [weak self] us in guard let self else { return }; self.statLock.lock(); self.rxMs += Double(us) / 1000; self.statLock.unlock() }
+        let st = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "stats"))
+        st.schedule(deadline: .now() + 1, repeating: 1); st.setEventHandler { [weak self] in self?.printStats() }; st.resume()
+        let ct = DispatchSource.makeTimerSource(flags: .strict, queue: DispatchQueue.main)
+        ct.schedule(deadline: .now(), repeating: .milliseconds(4), leeway: .microseconds(200)); ct.setEventHandler { [weak self] in self?.pollCursor() }; ct.resume()
+        timers = [st, ct]
+    }
+
+    func start(display: SCDisplay) async throws {
+        let cfg = SCStreamConfiguration()
+        cfg.width = width; cfg.height = height
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps * 2))   // 实际帧率由屏幕刷新率决定，留余量避免误丢帧
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+        cfg.colorSpaceName = CGColorSpace.sRGB
+        cfg.queueDepth = 6
+        cfg.showsCursor = false
+        let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg, delegate: self)
+        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: q)
+        try await s.startCapture()
+        stream = s
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, sb.isValid,
+              let info = (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
+              let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
+              let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+        var m: UInt32 = 0
+        if latest != nil, let rects = info[.dirtyRects] as? [CFDictionary] {
+            for r in rects { if let r = CGRect(dictionaryRepresentation: r) { m |= mask(of: r) } }
+        } else { m = all }
+        latest = pb
+        let t = nowUs()
+        latestTs = t      // 不用 SCK 的 PTS：它是预计上屏时刻，比交付时刻还晚
+        statLock.lock(); nCap += 1; statLock.unlock()
+        for i in 0..<tiles.count where m & (1 << UInt32(i)) != 0 { lastChange[i] = t }
+        dirty |= m
+        kick()
+    }
+
+    private func mask(of r: CGRect) -> UInt32 {
+        let tw = CGFloat(width / cols), th = CGFloat(height / rows)
+        guard r.width > 0, r.height > 0 else { return 0 }
+        let x0 = max(0, Int(r.minX / tw)), x1 = min(cols - 1, Int((r.maxX - 0.01) / tw))
+        let y0 = max(0, Int(r.minY / th)), y1 = min(rows - 1, Int((r.maxY - 0.01) / th))
+        guard x0 <= x1, y0 <= y1 else { return 0 }
+        var m: UInt32 = 0
+        for y in y0...y1 { for x in x0...x1 { m |= 1 << UInt32(y * cols + x) } }
+        return m
+    }
+
+    /// 编码器空闲且流水线有空位时，把「最新」的画面发出去；忙的时候只累积变化区域，不排队
+    private func kick() {
+        guard !encoding, let src = latest, server.hasClient else { return }
+        let t = nowUs()
+        var settled: UInt32 = 0
+        for i in 0..<tiles.count where stale & (1 << UInt32(i)) != 0 && t &- lastChange[i] > 60_000 { settled |= 1 << UInt32(i) }
+        settled &= ~dirty
+        if dirty == 0 && settled == 0 {
+            if stale != 0 && !wakeScheduled {
+                wakeScheduled = true
+                q.asyncAfter(deadline: .now() + .milliseconds(15)) { self.wakeScheduled = false; self.kick() }
+            }
+            return
+        }
+        guard server.reserve(force: needKey) else { return }    // 满了：等 ACK 回来再触发
+
+        let budget = max(1, Int(1000 / Double(fps) / tileCostMs))
+        var native: UInt32 = 0, useMotion = false
+        if needKey { native = all }
+        else if dirty.nonzeroBitCount <= budget {
+            native = dirty
+            for i in 0..<tiles.count where settled & (1 << UInt32(i)) != 0 && native.nonzeroBitCount < budget { native |= 1 << UInt32(i) }
+        } else { useMotion = true }
+        let motionMask = useMotion ? dirty : 0
+        if useMotion { stale |= dirty } else { stale &= ~native }
+        dirty = 0
+        let key = needKey; needKey = false
+        encoding = true
+        let k0 = nowUs()
+        frameId &+= 1
+        let id = frameId, ts = latestTs
+
+        if !useMotion {
+            // 小块用 CPU 拷贝：比 GPU 快（GPU 从空闲唤醒就要 3ms 左右）
+            let list = (0..<tiles.count).filter { native & (1 << UInt32($0)) != 0 }
+            copyTiles(from: src, list)
+            statLock.lock(); gpuMs += Double(nowUs() - k0) / 1000; statLock.unlock()
+            encodeFrame(id: id, ts: ts, list: list, motionMask: 0, key: key)
+            return
+        }
+        guard let y = planeTexture(cache, src, 0, write: false), let c = planeTexture(cache, src, 1, write: false),
+              let cb = gpu.makeCommandBuffer() else { encoding = false; dirty |= motionMask; server.release(); return }
+        for (k, e) in motion.enumerated() {
+            let sx = Double(e.width) / Double(width), sy = Double(e.height * 2) / Double(height)
+            var t = MPSScaleTransform(scaleX: sx, scaleY: sy, translateX: 0, translateY: -Double(k * e.height))
+            var tc = MPSScaleTransform(scaleX: sx, scaleY: sy, translateX: 0, translateY: -Double(k * e.height / 2))
+            withUnsafePointer(to: &t) { scaler.scaleTransform = $0; scaler.encode(commandBuffer: cb, sourceTexture: y.0, destinationTexture: e.luma) }
+            withUnsafePointer(to: &tc) { scaler.scaleTransform = $0; scaler.encode(commandBuffer: cb, sourceTexture: c.0, destinationTexture: e.chroma) }
+            scaler.scaleTransform = nil
+        }
+        cb.addCompletedHandler { [self] _ in
+            withExtendedLifetime((src, y, c)) {}
+            statLock.lock(); gpuMs += Double(nowUs() - k0) / 1000; statLock.unlock()
+            q.async { self.encodeFrame(id: id, ts: ts, list: [self.tiles.count, self.tiles.count + 1], motionMask: motionMask, key: key) }
+        }
+        cb.commit()
+    }
+
+    private func copyTiles(from src: CVPixelBuffer, _ list: [Int]) {
+        CVPixelBufferLockBaseAddress(src, .readOnly); defer { CVPixelBufferUnlockBaseAddress(src, .readOnly) }   // 这里会等系统把画面画完，约 3ms
+        DispatchQueue.concurrentPerform(iterations: list.count) { n in
+            let i = list[n], e = tiles[i], x0 = i % cols * e.width, y0 = i / cols * e.height
+            CVPixelBufferLockBaseAddress(e.buffer, []); defer { CVPixelBufferUnlockBaseAddress(e.buffer, []) }
+            for (plane, div) in [(0, 1), (1, 2)] {      // CbCr 交错存放：每行字节数与亮度相同，行数减半
+                guard let s = CVPixelBufferGetBaseAddressOfPlane(src, plane), let d = CVPixelBufferGetBaseAddressOfPlane(e.buffer, plane) else { continue }
+                let ss = CVPixelBufferGetBytesPerRowOfPlane(src, plane), ds = CVPixelBufferGetBytesPerRowOfPlane(e.buffer, plane)
+                for r in 0..<e.height / div { memcpy(d + r * ds, s + (r + y0 / div) * ss + x0, e.width) }
+            }
+        }
+    }
+
+    private func encodeFrame(id: UInt32, ts: UInt64, list: [Int], motionMask: UInt32, key: Bool) {
+        let t0 = nowUs()
+        var left = list.count
+        for i in list {
+            let e = i >= tiles.count ? motion[i - tiles.count] : tiles[i]
+            let k = key || !e.started
+            e.started = true
+            let ext = (id, UInt32(i) | UInt32(list.count) << 16, motionMask, UInt32(0))
+            e.encode(pts: CMTime(value: CMTimeValue(nowUs()), timescale: 1_000_000), ts: ts, key: k, ext: ext) { [self] data in
+                let pkt = data ?? tiledPacket(flags: 16, ts: ts, ext: ext, payload: 0) { _ in }
+                server.send(pkt)
+                q.async {
+                    if data == nil { self.dirty |= i >= self.tiles.count ? motionMask : 1 << UInt32(i) }   // 没编出来，下次重发
+                    left -= 1
+                    self.statLock.lock(); self.bytes += pkt.count; self.statLock.unlock()
+                    guard left == 0 else { return }
+                    let ms = Double(nowUs() - t0) / 1000
+                    if motionMask == 0 && !key { self.tileCostMs = min(8, max(1, self.tileCostMs * 0.95 + ms / Double(list.count) * 0.05)) }
+                    self.statLock.lock()
+                    self.encMs += ms
+                    if motionMask != 0 { self.nMotion += 1 } else { self.nNative += 1; self.nTiles += list.count }
+                    self.statLock.unlock()
+                    self.encoding = false
+                    self.kick()
+                }
+            }
+        }
+    }
+
+    // MARK: 鼠标
+
+    private var cursorSeed: Int32 = -1
+    // Swift 里被标为不可用，但系统里仍在：应用隐藏鼠标时（全屏视频等）跟着隐藏
+    private let cursorIsVisible: (@convention(c) () -> Int32)? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGCursorIsVisible").map { unsafeBitCast($0, to: (@convention(c) () -> Int32).self) }
+    private var lastCursor: (Int32, Int32, Bool)?
+
+    private func pollCursor() {
+        guard server.hasClient, let loc = CGEvent(source: nil)?.location else { return }
+        let b = CGDisplayBounds(displayID)
+        guard b.width > 0 else { return }
+        let k = CGFloat(width) / b.width
+        let inside = b.contains(loc)
+        let x = Int32((loc.x - b.minX) * k), y = Int32((loc.y - b.minY) * k)
+        let visible = inside && (cursorIsVisible?() ?? 1) != 0
+        q.async { [self] in
+            if let l = lastCursor, l == (x, y, visible) || (!l.2 && !visible) { return }
+            lastCursor = (x, y, visible)
+            server.send(tiledPacket(flags: 4, ts: nowUs(), ext: (UInt32(bitPattern: x), UInt32(bitPattern: y), visible ? 1 : 0, 0), payload: 0) { _ in })
+        }
+        guard inside else { return }
+        let seed = CGSCurrentCursorSeed()
+        guard q.sync(execute: { seed != cursorSeed }), let cur = NSCursor.currentSystem else { return }
+        q.sync { cursorSeed = seed }
+        let size = cur.image.size, w = Int((size.width * k).rounded()), h = Int((size.height * k).rounded())
+        guard w > 0, h > 0, w <= 1024, h <= 1024 else { return }
+        var px = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        ctx.interpolationQuality = .high
+        var r = CGRect(x: 0, y: 0, width: w, height: h)
+        guard let img = cur.image.cgImage(forProposedRect: &r, context: NSGraphicsContext(cgContext: ctx, flipped: false), hints: nil) else { return }
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let hot = (Int32(cur.hotSpot.x * k), Int32(cur.hotSpot.y * k))
+        server.send(tiledPacket(flags: 8, ts: nowUs(), ext: (UInt32(w), UInt32(h), UInt32(bitPattern: hot.0), UInt32(bitPattern: hot.1)), payload: px.count) { p in
+            px.withUnsafeBytes { p.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        })
+    }
+
+    private func printStats() {
+        statLock.lock(); defer { statLock.unlock() }
+        let dt = Double(nowUs() - statStart) / 1e6, n = nNative + nMotion
+        if n > 0 {
+            dec.sort(); shown.sort()
+            func pc(_ a: [Double], _ p: Double) -> Double { a.isEmpty ? 0 : a[min(a.count - 1, Int(Double(a.count) * p))] }
+            print(String(format: "采集 %.0f 发送 %.0f fps（原生 %d 帧/平均 %.1f 块，运动 %d 帧）| %6.1f Mbps | 准备 %.1f + 编码 %.1f + iMac 解码 %.1f ms | 采集→解码完 %.1f | 采集→显示 中位 %.1f / p95 %.1f ms",
+                         Double(nCap) / dt, Double(n) / dt, nNative, Double(nTiles) / Double(max(1, nNative)), nMotion, Double(bytes) * 8 / dt / 1e6,
+                         gpuMs / Double(n), encMs / Double(n), rxMs / Double(max(1, dec.count)), pc(dec, 0.5), pc(shown, 0.5), pc(shown, 0.95)))
+        }
+        nCap = 0; nNative = 0; nMotion = 0; nTiles = 0; bytes = 0; encMs = 0; gpuMs = 0; rxMs = 0; dec = []; shown = []; statStart = nowUs()
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        print("采集中断: \(error.localizedDescription)，自动重启采集")
+        restart(after: 1)
+    }
+
+    /// 采集被系统中断、系统/屏幕唤醒时重启采集；失败则每秒重试
+    func restart(after delay: Double) {
+        q.async {
+            guard !self.restarting else { return }
+            self.restarting = true
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1e9))
+                try? await self.stream?.stopCapture()
+                self.stream = nil
+                while true {
+                    self.beforeRestart?()
+                    if let c = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                       let d = c.displays.first(where: { $0.displayID == self.displayID }), (try? await self.start(display: d)) != nil { break }
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+                print("采集已恢复")
+                self.q.async { self.restarting = false; self.needKey = true; self.dirty = self.all; self.kick() }
+            }
+        }
+    }
+}
+
 func err(_ msg: String) -> NSError { NSError(domain: "ScreenStream", code: 1, userInfo: [NSLocalizedDescriptionKey: msg]) }
 
 // MARK: - main
 
 setlinebuf(stdout)
 var opt = Options.parse()
+if opt.imac { _ = NSApplication.shared }   // NSCursor.currentSystem 需要窗口服务连接
 var capturer: Capturer?
+var tileStreamer: TileStreamer?
 var virtualScreen: VirtualScreen?
 var signalSources: [DispatchSourceSignal] = []
 
@@ -634,6 +1078,17 @@ Task {
         w &= ~1; h &= ~1
 
         let server = try Server(port: opt.port, maxInFlight: opt.maxInFlight)
+        if opt.imac {
+            let ts = try TileStreamer(server: server, displayID: d.displayID, width: w, height: h, opt: opt)
+            if let vs = virtualScreen { ts.beforeRestart = { vs.ensureMode() } }
+            try await ts.start(display: d)
+            tileStreamer = ts
+            for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+                NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: nil) { _ in print("已唤醒，重启采集"); ts.restart(after: 2) }
+            }
+            print("监听 TCP \(opt.port)，等待 iMac 连接…")
+            return
+        }
         server.setHello(codecHEVC: opt.hevc, width: w, height: h)
         let enc = try Encoder(width: w, height: h, fps: opt.fps, bitrateMbps: opt.bitrateMbps, linkMbps: opt.linkMbps, hevc: opt.hevc, lowLatencyRC: opt.lowLatencyRC)
         let cap = Capturer(encoder: enc, server: server)

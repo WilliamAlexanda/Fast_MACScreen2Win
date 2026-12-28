@@ -7,3 +7,6 @@ windows/*.exe
 windows/*.obj
 windows/receiver_last_ip.txt
 .DS_Store
+
+# iMac build output
+imac/ScreenStream.app/

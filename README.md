@@ -96,6 +96,23 @@ cd Fast_MACScreen2Win/mac
 
 IP 和模式会保存在 exe 旁边的 `receiver_last_ip.txt`，下次连按两次回车即可。
 
+## 5K iMac 当扩展屏
+
+`imac/` 是给老款 5K iMac（Intel，macOS 11+，在 iMac15,1 / 2014 年末上实测）写的接收端，分辨率为原生 5120×2880。
+
+1. Mac 上运行 `mac/build.sh` 和 `imac/build.sh`，把 `imac/ScreenStream.app` 拷到 iMac 的「应用程序」；
+2. Mac 上双击 `mac/ScreenStream-iMac.command`（等同 `./sender --imac`，自动创建「看起来像 2560×1440」的 5K 虚拟屏）；
+3. iMac 上打开 ScreenStream.app。默认连接 `192.168.234.2`，其他地址用 `open -a ScreenStream --args <IP>`。
+
+iMac 上的按键：`D` 切换 直通（延迟最低）/ 合成（保证不撕裂）显示，`Esc` 退出。
+
+原理：画面切成 4×4 块，只编码变化的块（H.264，iMac 核显硬解，独显合成显示）。M2 编码整张 5K 要 35ms 左右，所以大面积变化时临时改发 3200×1800，停下后约 0.1 秒内补回原生 5K。鼠标单独传输，不经过视频编码。
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--tiles CxR` | 4x4 | 切块方式 |
+| `--motion WxH` | 3200x1800 | 大面积变化时的临时分辨率 |
+
 ## 参数
 
 ### Mac `sender`

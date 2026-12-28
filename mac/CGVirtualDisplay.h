@@ -38,3 +38,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)applySettings:(CGVirtualDisplaySettings *)settings;
 @end
 NS_ASSUME_NONNULL_END
+
+// 系统鼠标图案的版本号，图案变化时递增（CoreGraphics 未公开 API）
+extern int CGSCurrentCursorSeed(void);
