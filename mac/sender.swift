@@ -41,6 +41,7 @@ struct Options {
     var imac = false
     var cols = 4, rows = 4
     var motionW = 3200, motionH = 1800
+    var wifiMbps = 0.0      // iMac 从 Wi-Fi 连进来时的总码率上限，0 = 连上后测速自动选；走网线不限
     var displaySet = false
 
     static func parse() -> Options {
@@ -58,6 +59,7 @@ struct Options {
             case "--motion":
                 let p = next().split(separator: "x").compactMap { Int($0) }
                 if p.count == 2 { o.motionW = p[0] & ~1; o.motionH = p[1] & ~3 }
+            case "--wifi-bitrate": o.wifiMbps = max(2, Double(next()) ?? o.wifiMbps)
             case "--fps": o.fps = Int(next()) ?? 60
             case "--bitrate": o.bitrateMbps = Int(next()) ?? o.bitrateMbps
             case "--link": o.linkMbps = Int(next()) ?? o.linkMbps
@@ -79,7 +81,7 @@ struct Options {
                 用法: sender [--port 9999] [--display N] [--fps 65] [--bitrate 200] [--link 1000] [--h264]
                              [--size 3840x2160] [--max-inflight 2] [--llrc] [--no-cap] [--list]
                              [--virtual 1920x1080 [--hidpi] [--refresh 65]]
-                5K iMac: sender --imac [--tiles 4x4] [--motion 3200x1800]   （默认自动创建 2560x1440 HiDPI 虚拟屏）
+                5K iMac: sender --imac [--tiles 4x4] [--motion 3200x1800] [--wifi-bitrate 30（默认测速后自动选）]   （默认 2560x1440 HiDPI 虚拟屏，iMac 连上才创建）
                 """)
                 exit(a == "-h" || a == "--help" ? 0 : 1)
             }
@@ -127,10 +129,20 @@ final class Server {
     private var hello = Data()
     var onClientReady: (() -> Void)?
     var onKeyRequest: (() -> Void)?
+    private var greeted = false             // 当前连接发来过消息（确认是接收端，而不是端口扫描之类）
+    private let onPresence: ((Bool) -> Void)?
+    private var wifi = false                // 当前连接不是从有线网卡进来的
+    private let probeWifi: Bool             // Wi-Fi 连接先测速再开始串流
+    private var probing = false, probeLast: UInt32?
+    private var probe = (t0: UInt64(0), sent: 0, acked: 0, warmT: UInt64(0), warmBytes: 0, id: UInt32(0))
+    private var link = 0.0                  // 测出的带宽 Mbps，0 = 没测
+    private static let probeChunk = Data((0..<65536).map { _ in UInt8.random(in: 0...255) })
     let maxInFlight: Int
 
-    init(port: UInt16, maxInFlight: Int) throws {
-        self.maxInFlight = maxInFlight
+    /// onPresence：接收端上线（收到它的第一条消息）/ 离线
+    init(port: UInt16, maxInFlight: Int, probeWifi: Bool = false, hello: Data = Data(), onPresence: ((Bool) -> Void)? = nil) throws {
+        self.maxInFlight = maxInFlight; self.probeWifi = probeWifi
+        self.hello = hello; self.onPresence = onPresence
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         params = NWParameters(tls: nil, tcp: tcp)
@@ -172,8 +184,10 @@ final class Server {
             c.cancel()
             conn = nil
             setKeepAwake(false)
+            onPresence?(false)
             return
         }
+        if probing && nowUs() - probe.t0 > 4_500_000 { finishProbe() }      // 太慢或 ACK 丢了：按已收到的算
         if nowUs() - lastTx > 1_000_000 {
             var d = Data()
             d.appendLE(UInt32(0)); d.appendLE(UInt32(2)); d.appendLE(nowUs())
@@ -190,9 +204,13 @@ final class Server {
 
     func setHello(raw: Data) { queue.sync { hello = raw } }
 
+    /// 在网络队列上修改回调（这时可能已经有客户端连着）
+    func setHandlers(_ f: (Server) -> Void) { queue.sync { f(self) } }
+
     private func accept(_ c: NWConnection) {
         conn?.cancel()
         conn = c
+        greeted = false; probing = false; probeLast = nil; link = 0
         outstanding = 0
         lastAck = nowUs()
         lastRx = nowUs()
@@ -200,14 +218,9 @@ final class Server {
         c.stateUpdateHandler = { [weak self, weak c] st in
             guard let self, let c else { return }
             switch st {
-            case .ready:
-                print("客户端已连接: \(c.endpoint)")
-                self.setKeepAwake(true)
-                c.send(content: self.hello, completion: .idempotent)
-                self.readAcks(c)
-                self.onClientReady?()
+            case .ready: self.ready(c)
             case .failed, .cancelled:
-                if self.conn === c { self.conn = nil; print("客户端断开") }
+                if self.conn === c { self.conn = nil; print("客户端断开"); self.onPresence?(false) }
                 if self.conn == nil { self.setKeepAwake(false) }
             default: break
             }
@@ -215,15 +228,67 @@ final class Server {
         c.start(queue: queue)
     }
 
+    private func ready(_ c: NWConnection) {
+        let p = c.currentPath
+        wifi = !(p?.usesInterfaceType(.wiredEthernet) ?? true || p?.usesInterfaceType(.loopback) ?? true)
+        print("客户端已连接: \(c.endpoint)\(wifi ? "（Wi-Fi）" : "")")
+        setKeepAwake(true)
+        c.send(content: hello, completion: .idempotent)
+        readAcks(c)
+        guard wifi && probeWifi else { onClientReady?(); return }
+        probing = true
+        probe = (nowUs(), 0, 0, 0, 0, 0)
+        pumpProbe(c)
+    }
+
+    // MARK: 测速：发接收端会直接丢弃的数据（尺寸为 0 的鼠标图案），每块后面跟一个空帧，收到它的 ACK 就知道前面的都到了
+
+    private func pumpProbe(_ c: NWConnection) {
+        let dt = Double(nowUs() - probe.t0) / 1e6, n = Self.probeChunk.count
+        guard dt < 1.8 else { return }
+        // 在途数据约等于 0.3 秒的量：既能跑满带宽，慢网络上也不会积压太久
+        let window = min(4 << 20, max(4 * n, Int(Double(probe.acked) / max(dt, 0.05) * 0.3)))
+        while probe.sent - probe.acked < window {
+            probe.id += 1; probe.sent += n
+            var d = tiledPacket(flags: 8, ts: 0, ext: (0, 0, 0, 0), payload: n) { p in Self.probeChunk.withUnsafeBytes { p.copyMemory(from: $0.baseAddress!, byteCount: n) } }
+            d.append(tiledPacket(flags: 16, ts: nowUs(), ext: (probe.id, 1 << 16, 0, 0), payload: 0) { _ in })
+            c.send(content: d, completion: .idempotent)
+            lastTx = nowUs()
+        }
+    }
+
+    private func probeAck(_ c: NWConnection) {
+        let t = nowUs(), dt = Double(t - probe.t0) / 1e6
+        probe.acked += Self.probeChunk.count
+        if probe.warmT == 0 && dt > 0.4 { probe.warmT = t; probe.warmBytes = probe.acked }      // 跳过 TCP 起步阶段
+        pumpProbe(c)
+        if probe.acked >= probe.sent { finishProbe() }
+    }
+
+    private func finishProbe() {
+        let t = nowUs(), warm = probe.warmT > 0 && probe.acked - probe.warmBytes > 4 * Self.probeChunk.count
+        let bytes = warm ? probe.acked - probe.warmBytes : probe.acked, us = t - (warm ? probe.warmT : probe.t0)
+        link = max(1, Double(bytes * 8) / Double(max(1, us)))
+        probing = false; probeLast = probe.id
+        outstanding = 0; lastAck = t
+        onClientReady?()
+    }
+
+    /// 接收端严格按帧号显示：测速用掉的帧号之后要接着编
+    func takeProbeId() -> UInt32? { queue.sync { defer { probeLast = nil }; return probeLast } }
+    var linkMbps: Double { queue.sync { link } }
+
     private func readAcks(_ c: NWConnection) {
         c.receive(minimumIncompleteLength: 16, maximumLength: 16) { [weak self] data, _, done, err in
             guard let self, self.conn === c else { return }
             if let d = data, d.count == 16 {
                 self.lastRx = nowUs()
+                if !self.greeted { self.greeted = true; self.onPresence?(true) }
                 let type = d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian }
                 let extra = d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian }
                 let ts = d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt64.self).littleEndian }
                 switch type {
+                case 1 where self.probing: self.probeAck(c)
                 case 1:
                     self.onDecodeUs?(extra)
                     self.outstanding = max(0, self.outstanding - 1); self.lastAck = nowUs()
@@ -233,7 +298,7 @@ final class Server {
                 default: break // 4 = 心跳
                 }
             }
-            if !done && err == nil { self.readAcks(c) }
+            if !done && err == nil { self.readAcks(c) } else { c.cancel() }     // 对方正常退出：立刻断开，不用等 5 秒超时
         }
     }
 
@@ -243,7 +308,7 @@ final class Server {
             guard conn != nil else { return false }
             // 1 秒没有 ACK（比如丢了一个），重置计数，避免永久卡死
             if outstanding > 0 && nowUs() - lastAck > 1_000_000 { outstanding = 0; lastAck = nowUs() }
-            guard force || outstanding < maxInFlight else { return false }
+            guard force || outstanding < maxInFlight + (wifi ? wifiExtraInFlight : 0) else { return false }
             outstanding += 1
             return true
         }
@@ -251,11 +316,13 @@ final class Server {
 
     /// 编码失败时归还位置
     func release() { queue.async { self.outstanding = max(0, self.outstanding - 1) } }
-    var hasClient: Bool { queue.sync { conn != nil } }
+    var hasClient: Bool { queue.sync { conn != nil && !probing } }
+    var viaWifi: Bool { queue.sync { wifi } }
+    var wifiExtraInFlight = 0       // Wi-Fi 往返时间长，允许多几帧在途
 
     func send(_ data: Data) {
         queue.async {
-            guard let c = self.conn else { return }
+            guard let c = self.conn, !self.probing else { return }
             c.send(content: data, completion: .idempotent)
             self.lastTx = nowUs()
         }
@@ -546,7 +613,7 @@ final class Capturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
 // MARK: - 虚拟屏（CGVirtualDisplay，macOS 未公开 API，声明见 CGVirtualDisplay.h）
 
-/// 进程存活期间虚拟屏一直存在；进程退出（包括关闭终端窗口）时系统自动移除
+/// 对象存活期间虚拟屏一直存在；对象释放或进程退出（包括关闭终端窗口）时系统自动移除
 final class VirtualScreen {
     private let display: CGVirtualDisplay
     var displayID: CGDirectDisplayID { display.displayID }
@@ -639,9 +706,11 @@ final class TileEncoder {
     private let refs: [CVMetalTexture]
     private let session: VTCompressionSession
     var started = false             // 发过关键帧没有
+    let fullMbps: Double            // 不限速时的码率
+    private var mbps: Double
 
     init(width: Int, height: Int, fps: Int, mbps: Int, cache: CVMetalTextureCache) throws {
-        self.width = width; self.height = height
+        self.width = width; self.height = height; fullMbps = Double(mbps); self.mbps = Double(mbps)
         var pb: CVPixelBuffer?
         CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                             [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary, kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &pb)
@@ -678,6 +747,12 @@ final class TileEncoder {
     }
 
     deinit { VTCompressionSessionInvalidate(session) }
+
+    func setBitrate(_ m: Double) {
+        guard abs(m - mbps) > mbps * 0.05 else { return }
+        mbps = m
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: Int(m * 1_000_000) as CFNumber)
+    }
 
     /// done 的参数：完整的包；nil = 这一帧被编码器丢弃或出错
     func encode(pts: CMTime, ts: UInt64, key: Bool, ext: (UInt32, UInt32, UInt32, UInt32), done: @escaping (Data?) -> Void) {
@@ -731,12 +806,13 @@ final class TileStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private let server: Server
     private let q = DispatchQueue(label: "tiles", qos: .userInteractive)   // 下面所有状态只在 q 上访问
     private let width: Int, height: Int, cols: Int, rows: Int, fps: Int
-    private let tiles: [TileEncoder], motion: [TileEncoder]     // motion 分上下两半：编前半时后半在排队，前半已在传输/解码
+    private let tiles: [TileEncoder]
+    private var motion: [TileEncoder]     // motion 分上下两半：编前半时后半在排队，前半已在传输/解码
     private let gpu: MTLCommandQueue, scaler: MPSImageBilinearScale
     private let cache: CVMetalTextureCache
     private let displayID: CGDirectDisplayID
     private var stream: SCStream?
-    private var restarting = false
+    private var restarting = false, stopped = false
     var beforeRestart: (() -> Void)?
 
     private var latest: CVPixelBuffer?, latestTs: UInt64 = 0
@@ -747,6 +823,15 @@ final class TileStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var frameId: UInt32 = 0
     private var tileCostMs = 2.6            // 每块编码耗时（滑动平均），决定一帧最多编几块
     private let all: UInt32
+    // 限速（Wi-Fi）：每发一帧就按上限算出下一帧最早能发的时刻；变化中的块均分码率，静止后再用高码率补清晰。
+    // 编码器按时间戳间隔分配每帧大小，帧率一降每帧就变大、更慢；所以限速时时间戳固定按 1/60 秒递增，每帧大小按 wifiFps 算
+    private let opt: Options
+    private var wifiFps = 30.0              // 画面大幅变化时的目标帧率；内容简单、用不满码率时会更高
+    private var capMax = 0.0, sentAt: [UInt64] = [], lat: [Double] = [], winBytes = 0, bad = 0, good = 0, needGood = 2
+    private var motionBits: [Double] = [], gain = 1.0      // motion 帧实际大小；内容复杂时编码器会超预算，用 gain 压回去
+    private var pts: UInt64 = 0
+    private var cap = 0.0                   // Mbps，0 = 不限
+    private var nextSend: UInt64 = 0, paceScheduled = false, frameBytes = 0
 
     // 统计
     private let statLock = NSLock()
@@ -754,14 +839,21 @@ final class TileStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var statStart = nowUs()
     private var timers: [DispatchSourceTimer] = []
 
+    static func hello(width: Int, height: Int, opt: Options) throws -> Data {
+        guard width % (opt.cols * 2) == 0, height % (opt.rows * 2) == 0 else { throw err("\(width)x\(height) 不能均分成 \(opt.cols)x\(opt.rows) 块") }
+        var h = Data("SSTT".utf8)
+        for v in [1, width, height, opt.cols, opt.rows] { h.appendLE(UInt32(v)) }
+        return h
+    }
+
     init(server: Server, displayID: CGDirectDisplayID, width: Int, height: Int, opt: Options) throws {
+        let hello = try Self.hello(width: width, height: height, opt: opt)
         guard let dev = MTLCreateSystemDefaultDevice(), let gq = dev.makeCommandQueue() else { throw err("没有可用的 Metal 设备") }
         var c: CVMetalTextureCache?
         CVMetalTextureCacheCreate(nil, nil, dev, nil, &c)
         guard let cache = c else { throw err("创建纹理缓存失败") }
-        guard width % (opt.cols * 2) == 0, height % (opt.rows * 2) == 0 else { throw err("\(width)x\(height) 不能均分成 \(opt.cols)x\(opt.rows) 块") }
         self.server = server; self.displayID = displayID; self.width = width; self.height = height
-        cols = opt.cols; rows = opt.rows; fps = opt.fps; gpu = gq; self.cache = cache
+        cols = opt.cols; rows = opt.rows; fps = opt.fps; self.opt = opt; gpu = gq; self.cache = cache
         scaler = MPSImageBilinearScale(device: dev)
         let n = opt.cols * opt.rows
         all = n == 32 ? .max : (1 << UInt32(n)) - 1
@@ -772,27 +864,98 @@ final class TileStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         super.init()
         print("iMac 分块模式: \(width)x\(height) = \(cols)x\(rows) 块 \(tw)x\(th)，大面积变化时临时用 \(opt.motionW)x\(opt.motionH)")
 
-        var h = Data("SSTT".utf8)
-        for v in [1, width, height, cols, rows] { h.appendLE(UInt32(v)) }
-        server.setHello(raw: h)
+        server.setHello(raw: hello)
         let resync = { [weak self] in
             guard let self else { return }
-            self.q.async { self.needKey = true; self.dirty = self.all; self.motion.forEach { $0.started = false }; self.cursorSeed = -1; self.lastCursor = nil; self.kick() }
+            self.q.async { self.needKey = true; self.dirty = self.all; self.motion.forEach { $0.started = false }; self.cursorSeed = -1; self.lastCursor = nil; self.updateLink(); self.kick() }
         }
-        server.onClientReady = resync
-        server.onKeyRequest = { print("接收端解码出错，重发关键帧"); resync() }
-        server.onAck = { [weak self] type, ts in
-            guard let self else { return }
-            let ms = Double(nowUs() &- ts) / 1000
-            if ms < 10_000 { self.statLock.lock(); if type == 1 { self.dec.append(ms) } else { self.shown.append(ms) }; self.statLock.unlock() }
-            if type == 1 { self.q.async { self.kick() } }
+        server.setHandlers { server in
+            server.wifiExtraInFlight = 1
+            server.onClientReady = resync
+            server.onKeyRequest = { print("接收端解码出错，重发关键帧"); resync() }
+            server.onAck = { [weak self] type, ts in
+                guard let self else { return }
+                let ms = Double(nowUs() &- ts) / 1000
+                if ms < 10_000 { self.statLock.lock(); if type == 1 { self.dec.append(ms) } else { self.shown.append(ms) }; self.statLock.unlock() }
+                if type == 1 {
+                let t = nowUs()
+                self.q.async { if !self.sentAt.isEmpty { self.lat.append(Double(t - self.sentAt.removeFirst()) / 1000) }; self.kick() }
+            }
+            }
+            server.onDecodeUs = { [weak self] us in guard let self else { return }; self.statLock.lock(); self.rxMs += Double(us) / 1000; self.statLock.unlock() }
         }
-        server.onDecodeUs = { [weak self] us in guard let self else { return }; self.statLock.lock(); self.rxMs += Double(us) / 1000; self.statLock.unlock() }
         let st = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "stats"))
         st.schedule(deadline: .now() + 1, repeating: 1); st.setEventHandler { [weak self] in self?.printStats() }; st.resume()
         let ct = DispatchSource.makeTimerSource(flags: .strict, queue: DispatchQueue.main)
         ct.schedule(deadline: .now(), repeating: .milliseconds(4), leeway: .microseconds(200)); ct.setEventHandler { [weak self] in self?.pollCursor() }; ct.resume()
-        timers = [st, ct]
+        let at = DispatchSource.makeTimerSource(queue: q)
+        at.schedule(deadline: .now() + 1, repeating: 1); at.setEventHandler { [weak self] in self?.adapt() }; at.resume()
+        timers = [st, ct, at]
+        q.async { self.updateLink() }
+    }
+
+    private func updateLink() {
+        guard !encoding else { q.asyncAfter(deadline: .now() + .milliseconds(5)) { self.updateLink() }; return }
+        let link = server.linkMbps
+        sentAt = []; lat = []; bad = 0; good = 0; needGood = 2
+        guard server.viaWifi else {
+            if cap > 0 { print("走网线：不限码率") }
+            setCap(0); return
+        }
+        if opt.wifiMbps == 0 && link == 0 { return }        // 还在测速，测完会再调用
+        capMax = opt.wifiMbps > 0 ? opt.wifiMbps * 0.95 : min(200, link * 0.7)      // 留余量给 Wi-Fi 波动
+        if opt.wifiMbps == 0 { print(String(format: "Wi-Fi 测速：%.0f Mbps", link)) }
+        setCap(capMax)
+    }
+
+    /// 按码率上限选大面积变化时的分辨率和帧率：先保证 1080p 以内流畅（每像素约 0.3 bit），
+    /// 码率足够让更高分辨率也跑满 60fps（实测滚动文字每像素约 0.5 bit）时才提高分辨率。
+    /// 静止画面始终补到原生分辨率
+    private func setCap(_ c: Double) {
+        guard !encoding else { q.asyncAfter(deadline: .now() + .milliseconds(3)) { self.setCap(c) }; return }
+        var w = opt.motionW, h = opt.motionH
+        if c > 0 {
+            let aspect = Double(width) / Double(height)
+            let hs = [1800, 1440, 1080, 900, 720, 540].filter { $0 <= opt.motionH && $0 <= height }
+            func fps(_ h: Int) -> Double { min(60, c * 1e6 / (Double(h * h) * aspect * (h > 1080 ? 0.5 : 0.3))) }
+            h = hs.first { fps($0) >= ($0 > 1080 ? 60 : 30) } ?? hs.last ?? opt.motionH
+            w = Int((Double(h) * aspect).rounded()) & ~1
+            wifiFps = max(20, fps(h))
+        }
+        gain = 1; motionBits = []
+        let mbps = c > 0 ? frameShare(c, 2) : Double(opt.bitrateMbps / 2)
+        if motion[0].width != w || motion[0].height * 2 != h {
+            if let m = try? (0..<2).map({ _ in try TileEncoder(width: w, height: h / 4 * 2, fps: fps, mbps: max(1, Int(mbps)), cache: cache) }) { motion = m }
+        } else { motion.forEach { $0.setBitrate(mbps) } }
+        if c == 0 { tiles.forEach { $0.setBitrate($0.fullMbps) } }
+        cap = c; nextSend = 0
+        if c > 0 { print(String(format: "Wi-Fi 选档：总码率 ≤ %.0f Mbps，大面积变化时用 %dx%d、约 %.0f fps，静止后补到 %dx%d", c, w, h, wifiFps, width, height)) }
+    }
+
+    /// 每秒看一次：发出去的帧迟迟不到就降到实际传得动的速度，持续顺畅且快用满时再升。
+    /// 测速可能正好碰上 Wi-Fi 低谷，所以它只是起点：超过它以后升得慢一些，但不封顶在那里
+    private func adapt() {
+        let l = lat.sorted(), used = Double(winBytes * 8) / 1e6, mb = motionBits
+        lat = []; winBytes = 0; motionBits = []
+        guard cap > 0 else { return }
+        if mb.count >= 3 {
+            let r = mb.reduce(0, +) / Double(mb.count) / (cap * 1e6 / wifiFps)
+            let g = r > 1.1 ? max(0.25, gain / r) : r < 0.85 ? min(1, gain * 1.15) : gain
+            if g != gain { gain = g; motion.forEach { $0.setBitrate(frameShare(cap, 2) * g) } }
+        }
+        guard opt.wifiMbps == 0, l.count >= 3 else { return }
+        let mid = l[l.count / 2]
+        bad = mid > 200 ? bad + 1 : 0
+        good = mid < 80 && used > cap * 0.6 ? good + 1 : (mid > 120 ? 0 : good)
+        if bad >= 2 && cap > 3 { bad = 0; good = 0; needGood = 4; setCap(max(3, min(cap * 0.7, max(used * 0.9, cap * 0.35)))) }
+        else if good >= needGood && cap < 200 { good = 0; needGood = cap < capMax ? 2 : 3; setCap(min(200, cap * (cap < capMax ? 1.4 : 1.25))) }
+    }
+
+    /// n 路均分一帧的预算，换算成编码器按 60fps 时间戳理解的码率
+    private func frameShare(_ c: Double, _ n: Int) -> Double { c * 60 / wifiFps / Double(max(1, n)) }
+
+    private func charge(_ bytes: Int, from t: UInt64) {
+        if cap > 0 { winBytes += bytes; nextSend = max(t, nextSend) + UInt64(Double(bytes * 8) / cap) }
     }
 
     func start(display: SCDisplay) async throws {
@@ -841,7 +1004,7 @@ final class TileStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// 编码器空闲且流水线有空位时，把「最新」的画面发出去；忙的时候只累积变化区域，不排队
     private func kick() {
-        guard !encoding, let src = latest, server.hasClient else { return }
+        guard !encoding, !stopped, let src = latest, server.hasClient else { return }
         let t = nowUs()
         var settled: UInt32 = 0
         for i in 0..<tiles.count where stale & (1 << UInt32(i)) != 0 && t &- lastChange[i] > 60_000 { settled |= 1 << UInt32(i) }
@@ -850,6 +1013,13 @@ final class TileStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             if stale != 0 && !wakeScheduled {
                 wakeScheduled = true
                 q.asyncAfter(deadline: .now() + .milliseconds(15)) { self.wakeScheduled = false; self.kick() }
+            }
+            return
+        }
+        if cap > 0 && t < nextSend {        // 码率用完了：到点再发，期间的变化先累积
+            if !paceScheduled {
+                paceScheduled = true
+                q.asyncAfter(deadline: .now() + .microseconds(Int(nextSend - t))) { self.paceScheduled = false; self.kick() }
             }
             return
         }
@@ -864,10 +1034,20 @@ final class TileStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         } else { useMotion = true }
         let motionMask = useMotion ? dirty : 0
         if useMotion { stale |= dirty } else { stale &= ~native }
+        if cap > 0 && needKey { tiles.forEach { $0.setBitrate($0.fullMbps) } }
+        if cap > 0 && !useMotion && !needKey {
+            let share = frameShare(cap, dirty.nonzeroBitCount)
+            for (i, e) in tiles.enumerated() where native & (1 << UInt32(i)) != 0 {
+                let moving = dirty & (1 << UInt32(i)) != 0
+                e.setBitrate(moving ? min(share, e.fullMbps) : e.fullMbps)
+                if moving { stale |= 1 << UInt32(i) }
+            }
+        }
         dirty = 0
         let key = needKey; needKey = false
         encoding = true
         let k0 = nowUs()
+        if let last = server.takeProbeId() { frameId = last }
         frameId &+= 1
         let id = frameId, ts = latestTs
 
@@ -913,19 +1093,25 @@ final class TileStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private func encodeFrame(id: UInt32, ts: UInt64, list: [Int], motionMask: UInt32, key: Bool) {
         let t0 = nowUs()
         var left = list.count
+        frameBytes = 0
+        if cap > 0 { sentAt.append(t0); if sentAt.count > 64 { sentAt.removeFirst() } }
+        pts = cap > 0 && pts > 0 ? pts + 16_667 : max(t0, pts + 1)
         for i in list {
             let e = i >= tiles.count ? motion[i - tiles.count] : tiles[i]
             let k = key || !e.started
             e.started = true
             let ext = (id, UInt32(i) | UInt32(list.count) << 16, motionMask, UInt32(0))
-            e.encode(pts: CMTime(value: CMTimeValue(nowUs()), timescale: 1_000_000), ts: ts, key: k, ext: ext) { [self] data in
+            e.encode(pts: CMTime(value: CMTimeValue(pts), timescale: 1_000_000), ts: ts, key: k, ext: ext) { [self] data in
                 let pkt = data ?? tiledPacket(flags: 16, ts: ts, ext: ext, payload: 0) { _ in }
                 server.send(pkt)
                 q.async {
                     if data == nil { self.dirty |= i >= self.tiles.count ? motionMask : 1 << UInt32(i) }   // 没编出来，下次重发
                     left -= 1
+                    self.frameBytes += pkt.count
                     self.statLock.lock(); self.bytes += pkt.count; self.statLock.unlock()
                     guard left == 0 else { return }
+                    self.charge(self.frameBytes, from: t0)
+                    if self.cap > 0 && motionMask != 0 { self.motionBits.append(Double(self.frameBytes * 8)) }
                     let ms = Double(nowUs() - t0) / 1000
                     if motionMask == 0 && !key { self.tileCostMs = min(8, max(1, self.tileCostMs * 0.95 + ms / Double(list.count) * 0.05)) }
                     self.statLock.lock()
@@ -973,6 +1159,7 @@ final class TileStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let img = cur.image.cgImage(forProposedRect: &r, context: NSGraphicsContext(cgContext: ctx, flipped: false), hints: nil) else { return }
         ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
         let hot = (Int32(cur.hotSpot.x * k), Int32(cur.hotSpot.y * k))
+        q.async { self.charge(px.count, from: nowUs()) }
         server.send(tiledPacket(flags: 8, ts: nowUs(), ext: (UInt32(w), UInt32(h), UInt32(bitPattern: hot.0), UInt32(bitPattern: hot.1)), payload: px.count) { p in
             px.withUnsafeBytes { p.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         })
@@ -992,30 +1179,126 @@ final class TileStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        if q.sync(execute: { stopped }) { return }
         print("采集中断: \(error.localizedDescription)，自动重启采集")
         restart(after: 1)
+    }
+
+    /// 永久停止（之后不能再用）
+    func stop() async {
+        server.setHandlers { $0.onClientReady = nil; $0.onKeyRequest = nil; $0.onAck = nil; $0.onDecodeUs = nil }
+        let busy = q.sync { () -> Bool in stopped = true; latest = nil; return restarting }
+        timers.forEach { $0.cancel() }
+        beforeRestart = nil
+        if !busy { try? await stream?.stopCapture(); stream = nil }     // 正在重启采集的话由 restart 收尾
     }
 
     /// 采集被系统中断、系统/屏幕唤醒时重启采集；失败则每秒重试
     func restart(after delay: Double) {
         q.async {
-            guard !self.restarting else { return }
+            guard !self.restarting, !self.stopped else { return }
             self.restarting = true
             Task {
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1e9))
                 try? await self.stream?.stopCapture()
                 self.stream = nil
-                while true {
+                while !self.q.sync(execute: { self.stopped }) {
                     self.beforeRestart?()
                     if let c = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
                        let d = c.displays.first(where: { $0.displayID == self.displayID }), (try? await self.start(display: d)) != nil { break }
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
+                if self.q.sync(execute: { self.stopped }) { try? await self.stream?.stopCapture(); self.stream = nil; return }
                 print("采集已恢复")
                 self.q.async { self.restarting = false; self.needKey = true; self.dirty = self.all; self.kick() }
             }
         }
     }
+}
+
+/// 创建虚拟屏，并等它出现在 ScreenCaptureKit 的屏幕列表里
+func openVirtualScreen(_ opt: Options) async throws -> (VirtualScreen, SCDisplay) {
+    let vs = try VirtualScreen(width: opt.virtualW, height: opt.virtualH, hidpi: opt.hidpi,
+                               refresh: opt.refresh > 0 ? opt.refresh : max(opt.fps, 60))
+    for _ in 0..<50 {
+        let c = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        if let d = c.displays.first(where: { $0.displayID == vs.displayID }) { return (vs, d) }
+        try await Task.sleep(nanoseconds: 100_000_000)
+    }
+    throw err("虚拟屏没有出现在可采集的屏幕列表里。实际像素可能超过了这台 Mac 的采集上限"
+              + "（M2 实测：7680 宽不行，6400 宽可以），请关闭 HiDPI 或选更小的分辨率。")
+}
+
+/// iMac 模式：iMac 上的 ScreenStream 连上才创建虚拟屏，退出或断线后撤掉
+final class OnDemandScreen {
+    private let opt: Options
+    private let q = DispatchQueue(label: "ondemand")        // 下面的状态只在 q 上访问
+    private var server: Server?
+    private var session: (vs: VirtualScreen, ts: TileStreamer)?
+    private var present = false, busy = false, seq = 0, fails = 0
+
+    init(_ opt: Options) throws {
+        self.opt = opt
+        let k = opt.hidpi ? 2 : 1
+        let hello = try TileStreamer.hello(width: opt.virtualW * k, height: opt.virtualH * k, opt: opt)
+        try q.sync {
+            server = try Server(port: opt.port, maxInFlight: opt.maxInFlight, probeWifi: opt.wifiMbps == 0, hello: hello) { [weak self] on in self?.presence(on) }
+        }
+    }
+
+    /// 上线立即处理；离线等 3 秒，短暂断线重连时不拆屏，免得窗口来回跳
+    private func presence(_ on: Bool) {
+        q.async { [self] in
+            present = on; seq += 1
+            let n = seq
+            q.asyncAfter(deadline: .now() + (on ? 0 : 3)) { if n == self.seq { self.reconcile() } }
+        }
+    }
+
+    private func reconcile() {
+        guard !busy, let server, present != (session != nil) else { return }
+        busy = true
+        if session != nil {
+            Task {
+                await self.close()
+                print("iMac 已断开，撤掉虚拟屏，继续待命")
+                self.finish()
+            }
+            return
+        }
+        Task {
+            do {
+                let (vs, d) = try await openVirtualScreen(opt)
+                let k = opt.hidpi ? 2 : 1
+                let ts = try TileStreamer(server: server, displayID: vs.displayID, width: opt.virtualW * k, height: opt.virtualH * k, opt: opt)
+                ts.beforeRestart = { [weak vs] in vs?.ensureMode() }
+                do { try await ts.start(display: d) } catch { await ts.stop(); throw error }
+                q.sync { session = (vs, ts); fails = 0 }
+                finish()
+            } catch {
+                let wait = q.sync { fails += 1; return min(60, 3 << min(fails - 1, 5)) }      // 逐次拉长，免得屏幕反复闪
+                print("创建扩展屏失败: \(error.localizedDescription)，\(wait) 秒后重试")
+                finish(after: Double(wait))
+            }
+        }
+    }
+
+    /// 停止采集并等编码器和虚拟屏真正释放：硬件编码器路数有限，新旧两套同时存在会创建失败
+    private func close() async {
+        var old = q.sync { () -> (vs: VirtualScreen, ts: TileStreamer)? in defer { session = nil }; return session }
+        weak var ts = old?.ts
+        weak var vs = old?.vs
+        await old?.ts.stop()
+        old = nil
+        for _ in 0..<60 where ts != nil || vs != nil { try? await Task.sleep(nanoseconds: 50_000_000) }
+        if ts != nil || vs != nil { print("警告：旧的扩展屏没有完全释放") }
+    }
+
+    private func finish(after delay: Double = 0) {
+        q.asyncAfter(deadline: .now() + delay) { self.busy = false; self.reconcile() }
+    }
+
+    func restartCapture() { q.async { self.session?.ts.restart(after: 2) } }
 }
 
 func err(_ msg: String) -> NSError { NSError(domain: "ScreenStream", code: 1, userInfo: [NSLocalizedDescriptionKey: msg]) }
@@ -1028,25 +1311,24 @@ if opt.imac { _ = NSApplication.shared }   // NSCursor.currentSystem 需要窗�
 var capturer: Capturer?
 var tileStreamer: TileStreamer?
 var virtualScreen: VirtualScreen?
+var onDemand: OnDemandScreen?
 var signalSources: [DispatchSourceSignal] = []
 
 Task {
     do {
+        if opt.imac && opt.virtualW > 0 {
+            _ = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)     // 没有屏幕录制权限就现在报错
+            let od = try OnDemandScreen(opt)
+            onDemand = od
+            for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+                NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: nil) { _ in od.restartCapture() }
+            }
+            print("待命中（TCP \(opt.port)）：在 iMac 上打开 ScreenStream 就会创建 \(opt.virtualW)x\(opt.virtualH) 扩展屏，退出后自动撤掉")
+            return
+        }
         if opt.virtualW > 0 {
-            let vs = try VirtualScreen(width: opt.virtualW, height: opt.virtualH, hidpi: opt.hidpi,
-                                       refresh: opt.refresh > 0 ? opt.refresh : max(opt.fps, 60))
+            let (vs, _) = try await openVirtualScreen(opt)
             virtualScreen = vs
-            // 等它出现在 ScreenCaptureKit 的屏幕列表里，然后按 ID 选中
-            var found: Int?
-            for _ in 0..<50 {
-                let c = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                if let i = c.displays.firstIndex(where: { $0.displayID == vs.displayID }) { found = i; break }
-                try await Task.sleep(nanoseconds: 100_000_000)
-            }
-            guard found != nil else {
-                throw err("虚拟屏没有出现在可采集的屏幕列表里。实际像素可能超过了这台 Mac 的采集上限"
-                          + "（M2 实测：7680 宽不行，6400 宽可以），请关闭 HiDPI 或选更小的分辨率。")
-            }
             opt.display = Int(vs.displayID)
         }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -1077,10 +1359,9 @@ Task {
         }
         w &= ~1; h &= ~1
 
-        let server = try Server(port: opt.port, maxInFlight: opt.maxInFlight)
+        let server = try Server(port: opt.port, maxInFlight: opt.maxInFlight, probeWifi: opt.imac && opt.wifiMbps == 0)
         if opt.imac {
             let ts = try TileStreamer(server: server, displayID: d.displayID, width: w, height: h, opt: opt)
-            if let vs = virtualScreen { ts.beforeRestart = { vs.ensureMode() } }
             try await ts.start(display: d)
             tileStreamer = ts
             for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {

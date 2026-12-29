@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 双击启动：把 5K iMac 当扩展屏（iMac 上打开 ScreenStream.app）。关闭这个窗口即停止
+# 双击启动：把 5K iMac 当扩展屏。启动后待命，iMac 上打开 ScreenStream.app 才创建虚拟屏，退出后自动撤掉。关闭这个窗口即停止
 # 界面大小会记住上次的选择；带参数运行时不弹窗，直接传给 sender --imac
 cd "${0:A:h}"
 [[ -x sender ]] || ./build.sh || exit 1
