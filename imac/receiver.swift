@@ -73,15 +73,27 @@ final class Renderer {
                 + ty.sample(l, float2(a.x,d.y)).r*w0.x*w3.y + ty.sample(l, float2(b.x,d.y)).r*w12.x*w3.y + ty.sample(l, float2(d.x,d.y)).r*w3.x*w3.y;
         return float4(rgb709(y, tc.sample(l, i.uv).rg), 1);
     }
+    // 画面小于 5K 时（例如「看起来像 1080p」= 4K 像素）放大到面板分辨率：Catmull-Rom，比双线性锐利
+    fragment float4 upscale(V i [[stage_in]], texture2d<float> t [[texture(0)]]) {
+        constexpr sampler l(filter::linear, address::clamp_to_edge);
+        float2 sz = float2(t.get_width(), t.get_height()), p = i.uv * sz, c = floor(p - 0.5) + 0.5, f = p - c;
+        float2 w0 = f*(-0.5 + f*(1.0 - 0.5*f)), w1 = 1.0 + f*f*(-2.5 + 1.5*f), w2 = f*(0.5 + f*(2.0 - 1.5*f)), w3 = f*f*(-0.5 + 0.5*f);
+        float2 w12 = w1 + w2, a = (c - 1)/sz, b = (c + w2/w12)/sz, d = (c + 2)/sz;
+        float3 r = t.sample(l, float2(a.x,a.y)).rgb*w0.x*w0.y + t.sample(l, float2(b.x,a.y)).rgb*w12.x*w0.y + t.sample(l, float2(d.x,a.y)).rgb*w3.x*w0.y
+                 + t.sample(l, float2(a.x,b.y)).rgb*w0.x*w12.y + t.sample(l, float2(b.x,b.y)).rgb*w12.x*w12.y + t.sample(l, float2(d.x,b.y)).rgb*w3.x*w12.y
+                 + t.sample(l, float2(a.x,d.y)).rgb*w0.x*w3.y + t.sample(l, float2(b.x,d.y)).rgb*w12.x*w3.y + t.sample(l, float2(d.x,d.y)).rgb*w3.x*w3.y;
+        return float4(saturate(r), 1);
+    }
     fragment float4 copy(V i [[stage_in]], texture2d<float> t [[texture(0)]]) {
         constexpr sampler l(filter::linear, address::clamp_to_edge); return t.sample(l, i.uv);
     }
     """
     let device: MTLDevice, queue: MTLCommandQueue, layer: CAMetalLayer
     private let cache: CVMetalTextureCache
-    private let pTile, pMotion, pCopy, pCursor: MTLRenderPipelineState
+    private let pTile, pMotion, pUpscale, pCopy, pCursor: MTLRenderPipelineState
     private let lock = NSLock()             // 保护下面的状态
     private var canvas: MTLTexture?, cols = 1, rows = 1
+    private var scaled: MTLTexture?         // 画面尺寸与面板不同时，放大好的成品；在收到内容时就算好，不占用上屏前的时间
     private var cursorTex: MTLTexture?, cursor = (x: 0, y: 0, visible: false), hot = (x: 0, y: 0)
     private var needsPresent = false, pendingTs: UInt64 = 0
     private var queued = 0, skipped = 0, lastSubmit = 0.0     // 已提交还没上屏的帧数
@@ -109,13 +121,18 @@ final class Renderer {
             }
             return try! device.makeRenderPipelineState(descriptor: d)
         }
-        pTile = pipe("tile"); pMotion = pipe("motion"); pCopy = pipe("copy"); pCursor = pipe("copy", blend: true)
+        pTile = pipe("tile"); pMotion = pipe("motion"); pUpscale = pipe("upscale"); pCopy = pipe("copy"); pCursor = pipe("copy", blend: true)
     }
 
     func configure(width: Int, height: Int, cols: Int, rows: Int) {
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
         d.usage = [.renderTarget, .shaderRead]; d.storageMode = .private
-        lock.lock(); canvas = device.makeTexture(descriptor: d); self.cols = cols; self.rows = rows; cursorTex = nil; cursor.visible = false; lock.unlock()
+        let out = layer.drawableSize
+        let o = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: Int(out.width), height: Int(out.height), mipmapped: false)
+        o.usage = [.renderTarget, .shaderRead]; o.storageMode = .private
+        let sc = (o.width, o.height) == (width, height) ? nil : device.makeTexture(descriptor: o)
+        if sc != nil { log("画面 \(width)x\(height) 放大到 \(o.width)x\(o.height)") }
+        lock.lock(); scaled = sc; canvas = device.makeTexture(descriptor: d); self.cols = cols; self.rows = rows; cursorTex = nil; cursor.visible = false; lock.unlock()
     }
 
     private func planes(_ pb: CVPixelBuffer) -> (MTLTexture, MTLTexture, [CVMetalTexture])? {
@@ -162,6 +179,24 @@ final class Renderer {
             }
         }
         e.endEncoding()
+        if let sc = scaled {
+            // 只重新放大变化的块（外扩 4 像素，覆盖滤波范围）
+            var mask: UInt32 = 0
+            for p in parts { mask |= p.stream < cols * rows ? 1 << UInt32(p.stream) : p.mask }
+            let sp = MTLRenderPassDescriptor()
+            sp.colorAttachments[0].texture = sc; sp.colorAttachments[0].loadAction = .load; sp.colorAttachments[0].storeAction = .store
+            if let e = cb.makeRenderCommandEncoder(descriptor: sp) {
+                e.setRenderPipelineState(pUpscale); e.setFragmentTexture(canvas, index: 0); e.setVertexBytes(&full, length: 16, index: 0)
+                let kx = Double(sc.width) / Double(canvas.width), ky = Double(sc.height) / Double(canvas.height)
+                for i in 0..<cols * rows where mask & (1 << UInt32(i)) != 0 {
+                    let x0 = max(0, Int(Double(i % cols * tw) * kx) - 4), y0 = max(0, Int(Double(i / cols * th) * ky) - 4)
+                    let x1 = min(sc.width, Int(Double((i % cols + 1) * tw) * kx) + 5), y1 = min(sc.height, Int(Double((i / cols + 1) * th) * ky) + 5)
+                    e.setScissorRect(MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0))
+                    e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                }
+                e.endEncoding()
+            }
+        }
         cb.addCompletedHandler { _ in withExtendedLifetime(keep) {} }
         cb.commit()
         needsPresent = true; pendingTs = ts
@@ -183,9 +218,10 @@ final class Renderer {
         if ts != 0 { onShown?(ts) }
     }
 
-    private func draw(_ e: MTLRenderCommandEncoder, _ canvas: MTLTexture, _ cur: (x: Int, y: Int, visible: Bool), _ ct: MTLTexture?, _ hot: (x: Int, y: Int)) {
+    /// image = 要显示的成品；canvas 只用来确定鼠标坐标的比例
+    private func draw(_ e: MTLRenderCommandEncoder, _ image: MTLTexture, _ canvas: MTLTexture, _ cur: (x: Int, y: Int, visible: Bool), _ ct: MTLTexture?, _ hot: (x: Int, y: Int)) {
         var full = SIMD4<Float>(-1, 1, 1, -1)
-        e.setRenderPipelineState(pCopy); e.setFragmentTexture(canvas, index: 0); e.setVertexBytes(&full, length: 16, index: 0)
+        e.setRenderPipelineState(pCopy); e.setFragmentTexture(image, index: 0); e.setVertexBytes(&full, length: 16, index: 0)
         e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         if cur.visible, let t = ct {
             let W = Float(canvas.width), H = Float(canvas.height)
@@ -198,14 +234,14 @@ final class Renderer {
 
     /// 调试：kill -USR1 <pid> 把当前画面（5K，含鼠标）存成 /tmp/screenstream.png
     func dump(to path: String) {
-        lock.lock(); let src = canvas, cur = cursor, ct = cursorTex, hot = self.hot; lock.unlock()
-        guard let c = src else { return }
-        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: c.width, height: c.height, mipmapped: false)
+        lock.lock(); let src = canvas, image = scaled ?? canvas, cur = cursor, ct = cursorTex, hot = self.hot; lock.unlock()
+        guard let c = src, let im = image else { return }
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: im.width, height: im.height, mipmapped: false)
         td.usage = .renderTarget; td.storageMode = .private
         guard let t = device.makeTexture(descriptor: td), let cb = queue.makeCommandBuffer() else { return }
         let rp = MTLRenderPassDescriptor(); rp.colorAttachments[0].texture = t; rp.colorAttachments[0].loadAction = .dontCare; rp.colorAttachments[0].storeAction = .store
         guard let e = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
-        draw(e, c, cur, ct, hot); e.endEncoding()
+        draw(e, im, c, cur, ct, hot); e.endEncoding()
         guard let b = cb.makeBlitCommandEncoder(),
               let buf = device.makeBuffer(length: t.width * t.height * 4, options: .storageModeShared) else { return }
         b.copy(from: t, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(), sourceSize: MTLSize(width: t.width, height: t.height, depth: 1),
@@ -226,7 +262,7 @@ final class Renderer {
         if queued >= 1 { skipped += 1; lock.unlock(); return }  // 还有画面在排队：这次不提交，下次带上更新的内容
         queued += 1; lastSubmit = t
         needsPresent = false
-        let ts = pendingTs, cur = cursor, ct = cursorTex, hot = self.hot
+        let ts = pendingTs, cur = cursor, ct = cursorTex, hot = self.hot, image = scaled ?? canvas
         pendingTs = 0
         lock.unlock()
         let isDirect = direct && !windowed
@@ -234,7 +270,7 @@ final class Renderer {
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = dr.texture; rp.colorAttachments[0].loadAction = .dontCare; rp.colorAttachments[0].storeAction = .store
         guard let e = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
-        draw(e, canvas, cur, ct, hot)
+        draw(e, image, canvas, cur, ct, hot)
         e.endEncoding()
         dr.addPresentedHandler { [weak self] d in
             guard let self = self else { return }

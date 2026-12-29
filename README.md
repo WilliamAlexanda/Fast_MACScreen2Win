@@ -101,7 +101,7 @@ IP 和模式会保存在 exe 旁边的 `receiver_last_ip.txt`，下次连按两�
 `imac/` 是给老款 5K iMac（Intel，macOS 11+，在 iMac15,1 / 2014 年末上实测）写的接收端，分辨率为原生 5120×2880。
 
 1. Mac 上运行 `mac/build.sh` 和 `imac/build.sh`，把 `imac/ScreenStream.app` 拷到 iMac 的「应用程序」；
-2. Mac 上双击 `mac/ScreenStream-iMac.command`（等同 `./sender --imac`，自动创建「看起来像 2560×1440」的 5K 虚拟屏）；
+2. Mac 上双击 `mac/ScreenStream-iMac.command`，选择界面大小（会记住）：1920×1080 图标最大，2560×1440 是 5K 逐像素最清晰。都是 HiDPI；小于 5K 的画面由 iMac 用 Catmull-Rom 放大。命令行等同 `./sender --imac --virtual 1920x1080 --hidpi`；
 3. iMac 上打开 ScreenStream.app。默认连接 `192.168.234.2`，其他地址用 `open -a ScreenStream --args <IP>`。
 
 iMac 上的按键：`D` 切换 直通（延迟最低）/ 合成（保证不撕裂）显示，`Esc` 退出。
